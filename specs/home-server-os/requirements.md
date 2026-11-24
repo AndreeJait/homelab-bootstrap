@@ -173,4 +173,5 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
 
 ## Open questions
 
-None.
+- Q12: Where will this repo live (GitHub? private?) so the server can `git pull` updates? Until then
+  `homeserver apply` uses the copy installed from the USB, and updating means rebuilding the USB or copying files.

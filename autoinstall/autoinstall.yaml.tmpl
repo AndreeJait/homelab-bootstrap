@@ -30,3 +30,4 @@ autoinstall:
     - cp /target/opt/homeserver/system/homeserver-firstboot.service /target/etc/systemd/system/
     - curtin in-target -- systemctl enable homeserver-firstboot.service
     - curtin in-target -- ln -s /opt/homeserver/bin/homeserver /usr/local/bin/homeserver
+    - cp /target/opt/homeserver/system/homeserver-profile.sh /target/etc/profile.d/homeserver.sh

@@ -1,0 +1,7 @@
+# Entry point for `homeserver apply`, run on the server itself with the wizard's answers
+# (/etc/homeserver/host.yml) as extra vars. Roles are added by tasks T5–T8.
+- name: Home server
+  hosts: localhost
+  connection: local
+  become: true
+  roles: []

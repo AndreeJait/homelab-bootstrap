@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# The home server's own command. Spec: specs/home-server-os (AC-3, AC-10, AC-25).
+set -euo pipefail
+
+HOMESERVER_DIR=/opt/homeserver
+ETC=/etc/homeserver
+LOG_DIR=/var/log/homeserver
+SETUP_DONE=$ETC/.setup-done
+WIZARD=$HOMESERVER_DIR/bin/setup-wizard
+
+usage() {
+  cat <<'USAGE'
+Usage: homeserver <command>
+
+  setup [network|data|secrets]  answer the setup questions (all, or one section), then apply
+  apply                         update this repo and apply the configuration (safe to repeat)
+  status                        network, services and the last apply result
+  logs [provision|setup]        show a log (default: provision)
+  confirm-network               keep new network settings (otherwise they roll back after 3 minutes)
+USAGE
+}
+
+die() {
+  echo "homeserver: $*" >&2
+  exit 1
+}
+
+need_root() {
+  [[ $EUID -eq 0 ]] || die "run it with sudo: sudo homeserver $*"
+}
+
+take_lock() {
+  exec 9>/run/homeserver.lock
+  flock -n 9 && return
+  if [[ "$(systemctl show -p ActiveState --value homeserver-firstboot.service)" == activating ]]; then
+    die "setup is waiting on the laptop's screen. Finish it there, or stop it and continue here:
+  sudo systemctl stop homeserver-firstboot && sudo homeserver setup"
+  fi
+  die "another homeserver command is running."
+}
+
+install_tools() {
+  command -v git >/dev/null && command -v ansible-playbook >/dev/null && return
+  apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q git ansible-core
+}
+
+update_repo() {
+  if [[ -d $HOMESERVER_DIR/.git ]]; then
+    git -C "$HOMESERVER_DIR" pull --ff-only
+  else
+    echo "No git remote for $HOMESERVER_DIR yet; applying the copy that was installed from the USB."
+  fi
+}
+
+write_banner() {
+  mkdir -p /etc/issue.d
+  printf 'Home server %s: last apply %s at %s. Details: sudo homeserver status\n\n' \
+    "$(hostname)" "$1" "$(date '+%F %R')" > /etc/issue.d/homeserver.issue
+}
+
+# Called with the lock held. `if` disables set -e inside, so steps are chained with &&.
+do_apply() {
+  [[ -f $ETC/host.yml ]] || die "not set up yet: run sudo homeserver setup"
+  mkdir -p "$LOG_DIR"
+  echo "=== apply $(date -Is)" >> "$LOG_DIR/provision.log"
+  if { install_tools && update_repo &&
+       ansible-playbook -c local -i localhost, "$HOMESERVER_DIR/ansible/site.yml" -e "@$ETC/host.yml"; } 2>&1 \
+     | tee -a "$LOG_DIR/provision.log"; then
+    echo "=== result ok" >> "$LOG_DIR/provision.log"
+    write_banner OK
+    touch "$SETUP_DONE"
+  else
+    echo "=== result failed" >> "$LOG_DIR/provision.log"
+    write_banner FAILED
+    die "apply failed; see $LOG_DIR/provision.log or run: homeserver logs"
+  fi
+}
+
+cmd_setup() {
+  need_root setup "$@"
+  take_lock
+  python3 "$WIZARD" "$@"
+  do_apply
+}
+
+# Run by homeserver-firstboot.service on the console until setup has succeeded once.
+cmd_firstboot() {
+  need_root firstboot
+  take_lock
+  if [[ -f $SETUP_DONE ]]; then
+    echo "This server is already set up."
+    return
+  fi
+  if [[ ! -f $ETC/host.yml ]]; then
+    python3 "$WIZARD" || die "setup cancelled. It starts again at the next boot, or run: sudo homeserver setup"
+  fi
+  do_apply
+}
+
+cmd_apply() {
+  need_root apply
+  take_lock
+  do_apply
+}
+
+cmd_status() {
+  echo "Host:     $(hostname)"
+  if [[ -f $SETUP_DONE ]]; then
+    echo "Setup:    done"
+  else
+    echo "Setup:    not finished (sudo homeserver setup)"
+  fi
+  echo "Network:"
+  ip -4 -br addr show | awk '$1 != "lo" { print "  " $0 }'
+  echo "  gateway $(ip -4 route show default | awk '{print $3; exit}')"
+  echo "Services:"
+  local service
+  for service in docker cloudflared; do
+    if systemctl cat "$service.service" >/dev/null 2>&1; then
+      echo "  $service: $(systemctl is-active "$service")"
+    else
+      echo "  $service: not installed"
+    fi
+  done
+  if [[ -r $LOG_DIR/provision.log ]]; then
+    echo "Last apply: $(grep -E '^=== (apply|result)' "$LOG_DIR/provision.log" | tail -n 2 | sed 's/^=== //' | paste -sd ' ')"
+  fi
+}
+
+cmd_logs() {
+  local name=${1:-provision}
+  [[ $name == provision || $name == setup ]] || die "logs: choose provision or setup"
+  [[ -r $LOG_DIR/$name.log ]] || die "no $name log yet (or run with sudo)"
+  tail -n 200 "$LOG_DIR/$name.log"
+}
+
+main() {
+  local command=${1:-}
+  shift || true
+  case "$command" in
+    setup) cmd_setup "$@" ;;
+    firstboot) cmd_firstboot ;;
+    apply) cmd_apply ;;
+    status) cmd_status ;;
+    logs) cmd_logs "$@" ;;
+    confirm-network) need_root confirm-network; python3 "$WIZARD" --confirm-network ;;
+    revert-network) need_root revert-network; python3 "$WIZARD" --revert-network ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"

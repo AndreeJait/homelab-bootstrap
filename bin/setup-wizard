@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""Setup wizard behind `homeserver setup`: network, data disk and secrets.
+
+Spec: specs/home-server-os, AC-3 and AC-22 – AC-25. Answers go to /etc/homeserver/host.yml,
+secrets to /etc/homeserver/secrets.env (0600). The wizard owns the netplan file: it writes it,
+applies it, and rolls it back after 3 minutes unless the change is confirmed (AC-4).
+"""
+import argparse
+import getpass
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+ETC = Path("/etc/homeserver")
+HOST_YML = ETC / "host.yml"
+SECRETS_ENV = ETC / "secrets.env"
+NETPLAN_DIR = Path("/etc/netplan")
+NETPLAN_FILE = NETPLAN_DIR / "60-homeserver.yaml"
+NETPLAN_PREVIOUS = ETC / "netplan-previous"
+CLOUD_INIT_NETWORK_OFF = Path("/etc/cloud/cloud.cfg.d/99-homeserver-disable-network.cfg")
+SETUP_LOG = Path("/var/log/homeserver/setup.log")
+SECRETS_EXAMPLE = Path(__file__).resolve().parent.parent / "secrets.env.example"
+
+REVERT_UNIT = "homeserver-network-revert"
+REVERT_AFTER_SECONDS = 180
+DEFAULT_DNS = ["1.1.1.1", "8.8.8.8"]
+SKIP_INTERFACE_PREFIXES = ("docker", "veth", "br-", "virbr", "tailscale", "wg")
+# The suggested static address sits high in the subnet, away from where most routers hand out DHCP leases.
+SUGGESTED_HOST_NUMBER = 200
+# Asked on other screens, not on the secrets screen.
+SECRETS_OWNED_BY_OTHER_SECTIONS = {"WIFI_PASSPHRASE", "RESTIC_PASSWORD"}
+OS_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "[SWAP]"}
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ---------- UI ----------
+
+class WhiptailUI:
+    def _run(self, args):
+        result = subprocess.run(["whiptail", "--backtitle", "Home server setup", *args],
+                                stderr=subprocess.PIPE, text=True)
+        if result.returncode != 0:
+            raise Cancelled
+        return result.stderr
+
+    def menu(self, title, text, items, default=None):
+        args = ["--default-item", default] if default else []
+        args += ["--title", title, "--menu", text, "20", "78", "10"]
+        for tag, description in items:
+            args += [tag, description]
+        return self._run(args)
+
+    def input(self, title, text, initial=""):
+        return self._run(["--title", title, "--inputbox", text, "14", "78", initial]).strip()
+
+    def password(self, title, text):
+        return self._run(["--title", title, "--passwordbox", text, "14", "78"])
+
+    def yesno(self, title, text):
+        result = subprocess.run(["whiptail", "--backtitle", "Home server setup", "--title", title,
+                                 "--yesno", text, "18", "78"])
+        if result.returncode == 255:
+            raise Cancelled
+        return result.returncode == 0
+
+    def message(self, title, text):
+        self._run(["--title", title, "--msgbox", text, "18", "78"])
+
+
+class TextUI:
+    """Fallback when whiptail isn't installed."""
+
+    def _ask(self, prompt, secret=False):
+        try:
+            return getpass.getpass(prompt) if secret else input(prompt)
+        except EOFError:
+            raise Cancelled from None
+
+    def menu(self, title, text, items, default=None):
+        print(f"\n== {title} ==\n{text}")
+        tags = [tag for tag, _ in items]
+        for number, (tag, description) in enumerate(items, 1):
+            print(f"  {number}) {tag}  {description}")
+        hint = f" [{tags.index(default) + 1}]" if default in tags else ""
+        while True:
+            answer = self._ask(f"Choose 1-{len(items)}{hint}: ").strip()
+            if not answer and default in tags:
+                return default
+            if answer.isdigit() and 1 <= int(answer) <= len(items):
+                return tags[int(answer) - 1]
+
+    def input(self, title, text, initial=""):
+        return self._ask(f"\n== {title} ==\n{text}\n[{initial}]: ").strip() or initial
+
+    def password(self, title, text):
+        return self._ask(f"\n== {title} ==\n{text}\n> ", secret=True)
+
+    def yesno(self, title, text):
+        return self._ask(f"\n== {title} ==\n{text}\n[y/N]: ").strip().lower() in ("y", "yes")
+
+    def message(self, title, text):
+        self._ask(f"\n== {title} ==\n{text}\n(press Enter) ")
+
+
+# ---------- helpers ----------
+
+def run(*cmd, check=True):
+    return subprocess.run(cmd, check=check, capture_output=True, text=True)
+
+
+def run_json(*cmd):
+    return json.loads(run(*cmd).stdout)
+
+
+def log(message):
+    SETUP_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with SETUP_LOG.open("a") as f:
+        f.write(f"{datetime.now().isoformat(timespec='seconds')} {message}\n")
+
+
+def write_file(path, text, mode):
+    """Write atomically so a crash never leaves a half-written config."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_env(path):
+    values = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, value = line.split("=", 1)
+                values[key.strip()] = value
+    return values
+
+
+def write_env(path, values):
+    write_file(path, "".join(f"{key}={value}\n" for key, value in values.items()), 0o600)
+
+
+# ---------- network ----------
+
+def list_interfaces(links, is_wireless):
+    """Physical-looking interfaces from `ip -j link`, Ethernet with a cable first."""
+    interfaces = [
+        {"name": link["ifname"], "mac": link.get("address", ""),
+         "type": "wifi" if is_wireless(link["ifname"]) else "ethernet",
+         "up": link.get("operstate") == "UP"}
+        for link in links
+        if link.get("link_type") == "ether" and not link["ifname"].startswith(SKIP_INTERFACE_PREFIXES)
+    ]
+    return sorted(interfaces, key=lambda i: (i["type"] != "ethernet", not i["up"], i["name"]))
+
+
+def current_ipv4(addresses, routes, interface):
+    """The interface's current address and default gateway, from `ip -j addr` / `ip -j route`."""
+    address = next((ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}")
+                    for link in addresses if link["ifname"] == interface
+                    for a in link.get("addr_info", []) if a.get("family") == "inet"), None)
+    gateway = next((r["gateway"] for r in routes
+                    if r.get("dst") == "default" and r.get("dev") == interface and "gateway" in r), None)
+    return address, gateway
+
+
+def suggest_address(current, gateway, is_taken, tries=20):
+    """First free address from .200 up (or the middle of a small subnet), skipping the current lease."""
+    network = current.network
+    host_count = network.num_addresses - 2
+    start = SUGGESTED_HOST_NUMBER if host_count > SUGGESTED_HOST_NUMBER + tries else max(1, host_count // 2)
+    for offset in range(start, min(start + tries, host_count + 1)):
+        candidate = network.network_address + offset
+        if str(candidate) in (gateway, str(current.ip)):
+            continue
+        if not is_taken(candidate):
+            return ipaddress.ip_interface(f"{candidate}/{network.prefixlen}")
+    return None
+
+
+def parse_static(address, gateway, dns):
+    if "/" not in address:
+        raise ValueError("Write the address with its prefix, e.g. 192.168.1.200/24.")
+    try:
+        interface = ipaddress.IPv4Interface(address)
+        gateway_ip = ipaddress.IPv4Address(gateway)
+        dns_servers = [str(ipaddress.ip_address(d)) for d in re.split(r"[,\s]+", dns.strip()) if d]
+    except ValueError as e:
+        raise ValueError(f"Not a valid address: {e}") from None
+    if gateway_ip not in interface.network or gateway_ip == interface.ip:
+        raise ValueError(f"The gateway {gateway_ip} must be another address inside {interface.network}.")
+    if interface.ip in (interface.network.network_address, interface.network.broadcast_address):
+        raise ValueError(f"{interface.ip} is the network or broadcast address of {interface.network}.")
+    if not dns_servers:
+        raise ValueError("Give at least one DNS server.")
+    return {"address": str(interface), "gateway": str(gateway_ip), "dns": dns_servers}
+
+
+def render_netplan(net, wifi_passphrase=""):
+    # Matched by MAC; the interface keeps its name because renaming only takes effect after a reboot.
+    config = {"match": {"macaddress": net["mac"]}}
+    if net["mode"] == "dhcp":
+        config["dhcp4"] = True
+    else:
+        config.update({"dhcp4": False, "addresses": [net["address"]],
+                       "routes": [{"to": "default", "via": net["gateway"]}],
+                       "nameservers": {"addresses": net["dns"]}})
+    if net["type"] == "wifi":
+        config["access-points"] = {net["wifi_ssid"]: {"password": wifi_passphrase}}
+    section = "wifis" if net["type"] == "wifi" else "ethernets"
+    return {"network": {"version": 2, "renderer": "networkd", section: {net["interface"]: config}}}
+
+
+def address_is_taken(interface):
+    def is_taken(address):
+        if shutil.which("arping"):
+            # Duplicate address detection: exit 0 means nobody answered.
+            return run("arping", "-D", "-q", "-c", "2", "-w", "3", "-I", interface, str(address), check=False).returncode != 0
+        return run("ping", "-c", "1", "-W", "1", str(address), check=False).returncode == 0
+    return is_taken
+
+
+def ask_network(ui, previous, previous_wifi_passphrase):
+    interfaces = list_interfaces(run_json("ip", "-j", "link", "show"),
+                                 lambda name: Path(f"/sys/class/net/{name}/wireless").exists())
+    if not interfaces:
+        raise SystemExit("No network interface found.")
+    items = []
+    for i in interfaces:
+        kind = "Ethernet" if i["type"] == "ethernet" else "Wi-Fi"
+        link = "cable in" if i["type"] == "ethernet" and i["up"] else ("connected" if i["up"] else "no link")
+        items.append((i["name"], f"{kind:9}{i['mac']}  {link}"))
+    default = (previous or {}).get("interface", interfaces[0]["name"])
+    name = ui.menu("Network", "Which network port should the server use?\nEthernet is more reliable than Wi-Fi and is recommended.",
+                   items, default if default in dict(items) else None)
+    chosen = next(i for i in interfaces if i["name"] == name)
+    net = {"interface": name, "mac": chosen["mac"], "type": chosen["type"]}
+
+    wifi_passphrase = ""
+    if chosen["type"] == "wifi":
+        if not shutil.which("wpa_supplicant"):
+            raise SystemExit("Wi-Fi needs wpasupplicant, which isn't installed. Use Ethernet for the first setup.")
+        net["wifi_ssid"] = ui.input("Wi-Fi", "Network name (SSID):", (previous or {}).get("wifi_ssid", ""))
+        while True:
+            wifi_passphrase = ui.password("Wi-Fi", f"Password for {net['wifi_ssid']} (WPA2/WPA3-Personal):"
+                                          + ("\nLeave empty to keep the current one." if previous_wifi_passphrase else ""))
+            wifi_passphrase = wifi_passphrase or previous_wifi_passphrase
+            if 8 <= len(wifi_passphrase) <= 63:
+                break
+            ui.message("Wi-Fi", "A Wi-Fi password is 8 to 63 characters.")
+
+    mode = ui.menu("Network", f"How should {name} get its address?", [
+        ("static", "Fixed address (recommended for a server)"),
+        ("dhcp", "Automatic from the router (reserve it on the router so it doesn't change)")],
+        (previous or {}).get("mode", "static"))
+    net["mode"] = mode
+    if mode == "static":
+        net.update(ask_static(ui, name, previous if (previous or {}).get("mode") == "static" else None))
+    return net, wifi_passphrase
+
+
+def ask_static(ui, interface, previous):
+    current, gateway = current_ipv4(run_json("ip", "-j", "-4", "addr", "show"),
+                                    run_json("ip", "-j", "-4", "route", "show"), interface)
+    if previous:
+        address, gateway, dns = previous["address"], previous["gateway"], ", ".join(previous["dns"])
+        note = "Current settings are filled in."
+    elif current and gateway:
+        suggestion = suggest_address(current, gateway, address_is_taken(interface))
+        address = str(suggestion) if suggestion else ""
+        dns = ", ".join(DEFAULT_DNS)
+        note = (f"Filled in from what the router gave this laptop ({current}, gateway {gateway}).\n"
+                f"The suggested address is free right now. Best: pick one outside your router's DHCP range.")
+    else:
+        address, gateway, dns = "", "", ", ".join(DEFAULT_DNS)
+        note = "No address from a router on this port, so nothing to suggest. Example: 192.168.1.200/24, gateway 192.168.1.1."
+    while True:
+        address = ui.input("Static address", f"{note}\n\nServer address with prefix:", address)
+        gateway = ui.input("Static address", "Gateway (your router):", gateway or "")
+        dns = ui.input("Static address", "DNS servers, comma-separated:", dns)
+        try:
+            return parse_static(address, gateway, dns)
+        except ValueError as e:
+            ui.message("Static address", str(e))
+
+
+def apply_network(ui, net, wifi_passphrase):
+    """Write and apply netplan; roll back after REVERT_AFTER_SECONDS unless confirmed (AC-4)."""
+    run("systemctl", "stop", f"{REVERT_UNIT}.timer", check=False)
+    if NETPLAN_PREVIOUS.exists():
+        shutil.rmtree(NETPLAN_PREVIOUS)
+    NETPLAN_PREVIOUS.mkdir(parents=True)
+    for old in NETPLAN_DIR.glob("*.yaml"):
+        shutil.copy2(old, NETPLAN_PREVIOUS / old.name)
+        old.unlink()
+    if CLOUD_INIT_NETWORK_OFF.parent.exists():
+        write_file(CLOUD_INIT_NETWORK_OFF, "network: {config: disabled}\n", 0o644)
+    write_file(NETPLAN_FILE, yaml.safe_dump(render_netplan(net, wifi_passphrase), sort_keys=False), 0o600)
+
+    generated = run("netplan", "generate", check=False)
+    if generated.returncode != 0:
+        revert_network()
+        raise SystemExit(f"netplan rejected the config, nothing changed:\n{generated.stderr}")
+
+    run("systemd-run", f"--unit={REVERT_UNIT}", f"--on-active={REVERT_AFTER_SECONDS}",
+        "/usr/local/bin/homeserver", "revert-network")
+    new_ip = net.get("address", "").split("/")[0]
+    if new_ip and new_ip not in ssh_local_addresses() and ssh_local_addresses():
+        ui.message("Network", f"Your SSH connection will drop when the address changes.\n\n"
+                              f"Reconnect with:  ssh <user>@{new_ip}\nthen run:  sudo homeserver confirm-network\n\n"
+                              f"If you don't within {REVERT_AFTER_SECONDS // 60} minutes, the old network settings come back.")
+    log(f"network: applying {net['mode']} on {net['interface']}")
+    run("netplan", "apply")
+    address, internet = wait_for_network(net["interface"])
+    if ui.yesno("Network", f"Address on {net['interface']}: {address or 'none'}\n"
+                           f"Internet: {'works' if internet else 'NOT reachable'}\n\nKeep these settings?"):
+        confirm_network()
+    else:
+        revert_network()
+        raise SystemExit("Network settings rolled back.")
+
+
+def ssh_local_addresses():
+    """Server-side addresses of current SSH sessions (env vars don't survive sudo)."""
+    out = run("ss", "-Htn", "state", "established", "( sport = :22 )", check=False).stdout
+    return {line.split()[2].rsplit(":", 1)[0].strip("[]") for line in out.splitlines() if len(line.split()) >= 4}
+
+
+def wait_for_network(interface, seconds=30):
+    address = None
+    for _ in range(seconds // 2):
+        address, _gateway = current_ipv4(run_json("ip", "-j", "-4", "addr", "show"), [], interface)
+        if address and run("ping", "-c", "1", "-W", "2", "1.1.1.1", check=False).returncode == 0 \
+                and run("getent", "hosts", "archive.ubuntu.com", check=False).returncode == 0:
+            return address, True
+        time.sleep(2)
+    return address, False
+
+
+def confirm_network():
+    run("systemctl", "stop", f"{REVERT_UNIT}.timer", check=False)
+    log("network: confirmed")
+
+
+def revert_network():
+    run("systemctl", "stop", f"{REVERT_UNIT}.timer", check=False)
+    for current in NETPLAN_DIR.glob("*.yaml"):
+        current.unlink()
+    for saved in NETPLAN_PREVIOUS.glob("*.yaml"):
+        shutil.copy2(saved, NETPLAN_DIR / saved.name)
+    run("netplan", "apply", check=False)
+    log("network: rolled back to previous settings")
+
+
+# ---------- data disk ----------
+
+def data_candidates(lsblk):
+    """Filesystems or empty disks that can hold app data; skips the OS disk and the installer USB."""
+    def walk(device):
+        yield device
+        for child in device.get("children") or []:
+            yield from walk(child)
+
+    candidates = []
+    for disk in lsblk["blockdevices"]:
+        if disk.get("type") != "disk":
+            continue
+        nodes = list(walk(disk))
+        if any(m in OS_MOUNTPOINTS for n in nodes for m in (n.get("mountpoints") or []) if m):
+            continue
+        if any(n.get("fstype") == "iso9660" for n in nodes):
+            continue
+        filesystems = [n for n in nodes if n.get("fstype") and n["fstype"] not in ("LVM2_member", "crypto_LUKS", "swap")]
+        for n in filesystems:
+            candidates.append({"path": n["path"], "size": n["size"], "fstype": n["fstype"],
+                               "uuid": n["uuid"], "label": n.get("label") or "", "empty": False})
+        if not filesystems and len(nodes) == 1:
+            candidates.append({"path": disk["path"], "size": disk["size"], "fstype": "",
+                               "uuid": "", "label": "", "empty": True})
+    return candidates
+
+
+def ask_data(ui, previous):
+    candidates = data_candidates(run_json("lsblk", "-J", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,UUID,LABEL,MOUNTPOINTS"))
+    items = [("os", "Same disk as Ubuntu (default)")]
+    for c in candidates:
+        description = "empty disk, will be formatted" if c["empty"] else f"{c['fstype']} {c['label']}".strip()
+        items.append((c["path"], f"{c['size']:>7}  {description}"))
+    previous_uuid = (previous or {}).get("device_uuid")
+    default = next((c["path"] for c in candidates if previous_uuid and c["uuid"] == previous_uuid), "os")
+    choice = ui.menu("App data", "Where should app data live (/srv/homeserver/data)?", items, default)
+    if choice == "os":
+        return {"device_uuid": "", "fstype": ""}
+    chosen = next(c for c in candidates if c["path"] == choice)
+    if not chosen["empty"]:
+        return {"device_uuid": chosen["uuid"], "fstype": chosen["fstype"]}
+    name = Path(chosen["path"]).name
+    typed = ui.input("Format disk", f"{chosen['path']} ({chosen['size']}) will be ERASED and formatted ext4.\n"
+                                    f"Type {name} to confirm:")
+    if typed != name:
+        raise Cancelled
+    return {"format_device": chosen["path"]}
+
+
+def format_data_disk(path):
+    log(f"data: formatting {path}")
+    run("mkfs.ext4", "-F", "-L", "homeserver-data", path)
+    uuid = run("blkid", "-s", "UUID", "-o", "value", path).stdout.strip()
+    return {"device_uuid": uuid, "fstype": "ext4"}
+
+
+# ---------- secrets ----------
+
+def parse_secrets_example(text):
+    """[(KEY, help text)] from secrets.env.example; help is the comment block right above each key."""
+    keys, comments = [], []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            comments.append(stripped.lstrip("#").strip())
+            continue
+        match = re.match(r"([A-Z][A-Z0-9_]*)=", stripped)
+        if match:
+            keys.append((match.group(1), " ".join(comments)))
+        comments = []
+    return keys
+
+
+def secrets_from_usb():
+    """KEY=value pairs from secrets.env on the first removable drive that has one."""
+    lsblk = run_json("lsblk", "-J", "-o", "PATH,RM,FSTYPE,MOUNTPOINTS")
+
+    def walk(device):
+        yield device
+        for child in device.get("children") or []:
+            yield from walk(child)
+
+    for disk in lsblk["blockdevices"]:
+        if not disk.get("rm"):
+            continue
+        for node in walk(disk):
+            if not node.get("fstype") or node["fstype"] == "iso9660":
+                continue
+            with tempfile.TemporaryDirectory() as mountpoint:
+                if run("mount", "-o", "ro", node["path"], mountpoint, check=False).returncode != 0:
+                    continue
+                try:
+                    found = Path(mountpoint, "secrets.env")
+                    if found.is_file():
+                        return node["path"], read_env(found)
+                finally:
+                    run("umount", mountpoint, check=False)
+    return None, {}
+
+
+def ask_secrets(ui, current):
+    keys = [(k, h) for k, h in parse_secrets_example(SECRETS_EXAMPLE.read_text())
+            if k not in SECRETS_OWNED_BY_OTHER_SECTIONS]
+    source = ui.menu("Secrets", "Secrets stay on this server only (/etc/homeserver/secrets.env).", [
+        ("type", "Type or paste each one"),
+        ("usb", "Load secrets.env from a USB stick")], "type")
+    loaded = {}
+    if source == "usb":
+        device, loaded = secrets_from_usb()
+        ui.message("Secrets", f"Loaded {len(loaded)} values from {device}." if device
+                   else "No USB stick with a secrets.env in its top folder was found. Type them instead.")
+    updated = {}
+    for key, help_text in keys:
+        if key in loaded:
+            updated[key] = loaded[key]
+            continue
+        keep = "\nLeave empty to keep the current value." if current.get(key) else "\nLeave empty to skip."
+        value = ui.password("Secrets", f"{key}\n{help_text}{keep}").strip()
+        value = value or current.get(key, "")
+        if key == "CF_TUNNEL_TOKEN" and value and not re.fullmatch(r"eyJ[A-Za-z0-9+/=_-]{20,}", value):
+            if not ui.yesno("Secrets", "That doesn't look like a Cloudflare tunnel token (it usually starts with eyJ). Use it anyway?"):
+                value = current.get(key, "")
+        updated[key] = value
+    return updated
+
+
+# ---------- main ----------
+
+def summary(host, secrets, sections):
+    lines = []
+    if "network" in sections:
+        net = host["network"]
+        where = f"Wi-Fi {net['wifi_ssid']}" if net["type"] == "wifi" else "Ethernet"
+        how = "DHCP" if net["mode"] == "dhcp" else f"{net['address']} via {net['gateway']}, DNS {', '.join(net['dns'])}"
+        lines.append(f"Network:  {net['interface']} ({where}), {how}")
+    if "data" in sections:
+        data = host["data"]
+        lines.append("App data: " + ("same disk as Ubuntu" if not data.get("device_uuid") and "format_device" not in data
+                                     else f"format {data['format_device']}" if "format_device" in data
+                                     else f"disk {data['device_uuid']} ({data['fstype']})"))
+    if "secrets" in sections:
+        keys = [k for k, _ in parse_secrets_example(SECRETS_EXAMPLE.read_text()) if k not in SECRETS_OWNED_BY_OTHER_SECTIONS]
+        lines.append("Secrets:  " + ", ".join(f"{k} {'set' if secrets.get(k) else 'empty'}" for k in keys))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Home server setup wizard.")
+    parser.add_argument("section", nargs="?", choices=["all", "network", "data", "secrets"], default="all")
+    parser.add_argument("--confirm-network", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--revert-network", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        raise SystemExit("Run as root: sudo homeserver setup")
+    if args.confirm_network:
+        return confirm_network()
+    if args.revert_network:
+        return revert_network()
+
+    ui = WhiptailUI() if shutil.which("whiptail") else TextUI()
+    sections = ["network", "data", "secrets"] if args.section == "all" else [args.section]
+    host = yaml.safe_load(HOST_YML.read_text()) if HOST_YML.exists() else {}
+    secrets = read_env(SECRETS_ENV)
+    try:
+        if "network" in sections:
+            host["network"], wifi_passphrase = ask_network(ui, host.get("network"), secrets.get("WIFI_PASSPHRASE", ""))
+            if wifi_passphrase:
+                secrets["WIFI_PASSPHRASE"] = wifi_passphrase
+        if "data" in sections:
+            host["data"] = ask_data(ui, host.get("data"))
+        if "secrets" in sections:
+            secrets.update(ask_secrets(ui, secrets))
+        if not ui.yesno("Summary", summary(host, secrets, sections) + "\n\nSave and apply?"):
+            raise Cancelled
+    except Cancelled:
+        raise SystemExit("Setup cancelled; nothing was changed.") from None
+
+    if "format_device" in host.get("data", {}):
+        host["data"] = format_data_disk(host["data"]["format_device"])
+    write_env(SECRETS_ENV, secrets)
+    header = "# Written by `homeserver setup`. Change with: sudo homeserver setup [network|data|secrets]\n"
+    write_file(HOST_YML, header + yaml.safe_dump(host, sort_keys=False), 0o644)
+    log(f"saved sections: {', '.join(sections)}")
+    if "network" in sections:
+        apply_network(ui, host["network"], secrets.get("WIFI_PASSPHRASE", ""))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

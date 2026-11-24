@@ -9,8 +9,8 @@ approved: 2026-11-24
 - [x] T1 Repo skeleton, `.gitignore`, `secrets.env.example`, pre-commit hook — AC-11, AC-23 — `.gitignore`, `.githooks/`
 - [ ] T2 `autoinstall/autoinstall.yaml.tmpl` with storage confirmation + late-commands (written; boot test in T9) — AC-1, AC-2 — `autoinstall/`
 - [ ] T3 `scripts/build-iso.sh` (Docker + xorriso, checksum verify, `--release`, `--yes-wipe`, repo on ISO, refuse secrets) — AC-1, AC-2 — `scripts/` (written; real ISO build needs T4, verified in T9)
-- [ ] T4 `bin/homeserver` + `homeserver-firstboot.service` — AC-3, AC-10 — `bin/`, `ansible/roles/base/`
-- [ ] T4b Setup wizard: network (interfaces, DHCP/static recommendation, Wi-Fi scan), data disk, secrets, `host.yml` — AC-22 – AC-25 — `bin/setup-wizard`
+- [ ] T4 `bin/homeserver` + `homeserver-firstboot.service` + SSH profile hook — AC-3, AC-10 — `bin/`, `system/`, `ansible/site.yml` (written; on-device test in T9)
+- [ ] T4b Setup wizard: network (interfaces, DHCP/static recommendation, Wi-Fi), data disk, secrets, `host.yml`, network rollback — AC-4, AC-22 – AC-25 — `bin/setup-wizard`, `tests/` (written; on-device test in T9; Wi-Fi SSID scan not done)
 - [ ] T5 Roles `base`, `network`, `power` — AC-4, AC-5 — `ansible/roles/{base,network,power}/`
 - [ ] T6 Roles `docker`, `firewall` (+ 127.0.0.1 publish rule) — AC-6, AC-8 — `ansible/roles/{docker,firewall}/`
 - [ ] T7 Role `cloudflared` — AC-7 — `ansible/roles/cloudflared/`
@@ -45,3 +45,18 @@ approved: 2026-11-24
 - Pre-commit hook in a scratch git repo: blocks `secrets.env` and a staged token; allows
   `secrets.env.example` and the patterns file.
 - Not yet verified: ISO download, xorriso repack and an actual Subiquity install (needs T4, then T9).
+
+### 2026-11-24 — T4, T4b (first pass)
+- `python3 -B -m unittest discover -s tests` → 16 tests OK: interface listing/order, lease + gateway parsing,
+  suggested address (.200, skip taken/current, small subnet, /8 without enumerating, none free),
+  static validation (7 bad inputs rejected), netplan render (static Ethernet, DHCP Wi-Fi), data-disk
+  candidates (OS LVM disk, installer USB and loop devices skipped), secrets example parsing, env round-trip
+  with `=`/`&` and 0600 mode, secrets screen (empty keeps current, bad token refused, RESTIC/WIFI not asked).
+- `shellcheck bin/homeserver system/homeserver-profile.sh scripts/build-iso.sh` → clean.
+  `systemd-analyze verify system/homeserver-firstboot.service` → only "homeserver not installed" (expected).
+- Smoke (non-root): `--help`, unknown command → exit 1, `apply`/`setup` → "run it with sudo", `logs nope` refused,
+  `status` printed. Found and fixed: `status` exited 1 when only `lo` existed (grep + pipefail) → awk.
+- `build-iso.sh` functions re-run: `check_repo_ready` passes; rendered config has 5 late-commands (adds the
+  profile hook); staged repo contains `bin/`, `system/`, no `__pycache__`.
+- Not verified yet (needs root on a real install, T9): whiptail screens, netplan apply/rollback, disk
+  formatting, USB secrets loading, first-boot service on tty1, ansible run.

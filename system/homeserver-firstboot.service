@@ -1,0 +1,22 @@
+# Shows `homeserver setup` on the laptop's screen (tty1) until setup has succeeded once (AC-3).
+# Installed and enabled by the installer's late-commands.
+[Unit]
+Description=Home server first-boot setup
+After=network.target systemd-user-sessions.service
+Before=getty@tty1.service
+ConditionPathExists=!/etc/homeserver/.setup-done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homeserver firstboot
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TimeoutStartSec=infinity
+Environment=TERM=linux
+
+[Install]
+WantedBy=multi-user.target

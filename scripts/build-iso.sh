@@ -74,7 +74,7 @@ stage_repo() {
   local dest=$1
   mkdir -p "$dest"
   tar -C "$repo_dir" --exclude=./.git --exclude=./build --exclude=./iso.conf \
-    --exclude=./secrets.env --exclude='*.iso' -cf - . | tar -C "$dest" -xf -
+    --exclude=./secrets.env --exclude='*.iso' --exclude=__pycache__ -cf - . | tar -C "$dest" -xf -
 
   # The ISO must be safe to share (AC-23).
   if [[ -n "$(find "$dest" -name secrets.env)" ]] \

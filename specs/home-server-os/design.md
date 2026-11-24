@@ -93,23 +93,37 @@ home-server-os/
   `docker run ubuntu` so it works from the Mac.
 
 ### First boot & setup wizard (AC-3, AC-22 – AC-25)
-- `homeserver-firstboot.service` puts `homeserver setup` on tty1 (`Conflicts=getty@tty1`), and
-  `/etc/profile.d/homeserver.sh` starts it on SSH login until setup is done. After the wizard it
-  runs `homeserver apply` and disables itself; on failure it stays enabled and retries next boot.
+- `homeserver-firstboot.service` (oneshot, `TTYPath=/dev/tty1`, `Before=getty@tty1.service`,
+  `ConditionPathExists=!/etc/homeserver/.setup-done`) runs `homeserver firstboot` on the laptop screen:
+  wizard if there are no answers yet, then apply. The login prompt appears after it ends, whatever the result.
+  `.setup-done` is written only by a successful apply, so a failed setup runs again next boot without
+  re-asking (answers are already saved).
+- `/etc/profile.d/homeserver.sh` runs `sudo homeserver firstboot` on SSH login until setup is done.
+  All `homeserver` commands take `/run/homeserver.lock`; if the console wizard holds it, SSH users are told
+  to finish on screen or `sudo systemctl stop homeserver-firstboot && sudo homeserver setup`.
+- `bin/setup-wizard` is Python 3 + PyYAML (both already on Ubuntu Server, cloud-init depends on them):
+  it parses `ip -j` / `lsblk -J` output, which bash can't do without `jq`. whiptail UI, plain-text fallback.
 - Wizard screens (whiptail, plain-text fallback):
-  1. **Network** — table of interfaces from `ip -j link` + `/sys/class/net/*/wireless`:
-     name, Ethernet/Wi-Fi, MAC, link. Pick one → DHCP or static (Ethernet pre-selected and labelled
-     "recommended"). Wi-Fi: `iw dev <if> scan` list → SSID → hidden passphrase → test connect.
+  1. **Network** — interfaces from `ip -j link` + `/sys/class/net/*/wireless` (Docker/veth/bridges hidden):
+     name, Ethernet/Wi-Fi, MAC, link; Ethernet with a cable listed first. Pick one → static (default) or DHCP.
+     Wi-Fi: SSID typed, hidden passphrase (8–63 chars, stored in `secrets.env`). v1 has no SSID scan, and a
+     wrong passphrase shows up as "Internet: NOT reachable" after applying (then roll back and re-run).
+     Needs `wpasupplicant`; if missing the wizard says to use Ethernet for the first setup.
   2. **Static values** — pre-filled from the current lease (`ip -j addr`, `ip -j route`):
      prefix and gateway from the lease, DNS `1.1.1.1, 8.8.8.8`, suggested address `<subnet>.200`
-     (outside common router DHCP pools). `arping -D` checks it's free; if taken, suggests the next free one.
+     (middle of the subnet if it's smaller than that), skipping the gateway and the current lease.
+     `arping -D` (or `ping` if arping is missing) checks it's free; if taken, tries the next 20.
      Note on screen: "or keep DHCP and reserve this MAC on your router".
   3. **Data disk** — `lsblk -J` minus the OS disk: OS disk (default) or another disk/partition.
-     Existing filesystem → mount by UUID at `/srv/homeserver/data`. Empty disk → format ext4 only after
-     typing the device name (e.g. `sdb`).
+     Skips the OS disk (anything mounted at `/`, `/boot`, swap) and the installer USB (iso9660).
+     Existing filesystem → its UUID is saved; the folders role (T8) mounts it at `/srv/homeserver/data`.
+     Empty disk → formatted ext4 (label `homeserver-data`) only after typing the device name, and only
+     after the summary is confirmed.
   4. **Secrets** — hidden input per key from `secrets.env.example` (`CF_TUNNEL_TOKEN`, `NOTIFY_URL`, ...),
      or "load from USB": lists mounted removable media, reads a `secrets.env` there.
-  5. **Summary** → confirm → write `/etc/homeserver/host.yml` + `/etc/homeserver/secrets.env` (0600) → apply.
+  5. **Summary** → confirm → write `/etc/homeserver/host.yml` + `/etc/homeserver/secrets.env` (0600),
+     atomically → apply network (below) → `homeserver apply`.
+  The backup step (destinations, restic password) is added to the wizard by T8c.
 - Answers live in `host.yml`, so `apply` and `reset` never ask again unless `homeserver setup [section]`
   or `reset --reconfigure`.
 - Results go to `/var/log/homeserver/provision.log`; a short summary goes to `/etc/issue.d/` so
@@ -130,12 +144,16 @@ Changed when porting:
 - Lid ignore alone doesn't stop idle/other suspend → also mask sleep targets (AC-5).
 
 ### Network (AC-4)
-- netplan file `/etc/netplan/60-homeserver.yaml` rendered from `host.yml`: the chosen interface
-  matched by MAC (`match: macaddress` + `set-name: lan0`), so a renamed NIC still works.
-  `ethernets:` or `wifis:` (with `access-points`; the Wi-Fi passphrase is read from `secrets.env`,
-  file mode 0600) and DHCP or static values.
-- Applied with `netplan try --timeout 120` when the change comes from an SSH session, so a wrong
-  address rolls back by itself (AC-4). Cloud-init network config disabled.
+- **Owned by the wizard, not Ansible**, so there's one renderer: `/etc/netplan/60-homeserver.yaml`
+  (0600, `renderer: networkd`), `ethernets:` or `wifis:`, matched by MAC. The interface keeps its kernel
+  name (no `set-name`: a rename only takes effect after reboot, which breaks apply-and-confirm).
+- Before applying: existing `/etc/netplan/*.yaml` (e.g. the installer's `50-cloud-init.yaml`) move to
+  `/etc/homeserver/netplan-previous/`; cloud-init network config is disabled; `netplan generate` must pass.
+- Rollback (AC-4): `systemd-run --on-active=180 homeserver revert-network` is scheduled, then
+  `netplan apply`. The wizard shows the new address and whether the internet works; "keep" stops the timer.
+  If an SSH session is on an address that's going away (`ss` shows sessions; env vars don't survive sudo),
+  the wizard first says: reconnect to the new address and run `sudo homeserver confirm-network`
+  within 3 minutes. `netplan try` isn't used because its confirmation has to come from the session that dies.
 
 ### Power (AC-5)
 - `/etc/systemd/logind.conf.d/homeserver.conf`: `HandleLidSwitch=ignore`,
@@ -185,7 +203,11 @@ Exact list confirmed by Q5.
 All bound to `127.0.0.1` and published through the tunnel behind Zero Trust Access.
 
 ### Re-apply (AC-10)
-`homeserver apply` = `git -C /opt/homeserver pull --ff-only && ansible-playbook -c local -i localhost, site.yml`.
+`homeserver apply` = install git + ansible-core if missing → `git pull --ff-only` if `/opt/homeserver` is a
+clone (the copy from the USB isn't; see open question on the repo remote) → `ansible-playbook -c local
+-i localhost, ansible/site.yml -e @/etc/homeserver/host.yml`, output appended to
+`/var/log/homeserver/provision.log` with `=== apply` / `=== result ok|failed` markers, and a one-line
+result in `/etc/issue.d/homeserver.issue` (shown above the console login).
 Each role uses Ansible modules (not shell) so a second run reports `changed=0`.
 `homeserver status` shows service health, tunnel status and running stacks.
 

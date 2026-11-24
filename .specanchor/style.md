@@ -6,7 +6,7 @@ Agents: read this before writing code. General rules come from the `specanchor` 
 <!-- specanchor:detected:start -->
 ## Detected (by `specanchor scan`, do not edit)
 
-- Languages: Shell (1 files)
+- Languages: Shell (2 files)
 
 ### Check commands
 
