@@ -54,6 +54,13 @@ take_lock() {
     die "setup is waiting on the laptop's screen. Finish it there, or stop it and continue here:
   sudo systemctl stop homeserver-firstboot && sudo homeserver setup"
   fi
+  local holder
+  holder=$(fuser /run/homeserver.lock 2>/dev/null | tr -s ' ' '\n' | grep -v '^$' | head -n 1 || true)
+  if [[ -n $holder ]]; then
+    die "another homeserver command is running:
+$(ps -o pid=,etime=,args= -p "$holder")
+Follow it: sudo tail -f $LOG_DIR/provision.log   Stop a stuck one: sudo kill $holder"
+  fi
   die "another homeserver command is running."
 }
 
@@ -65,11 +72,12 @@ install_tools() {
   ansible-galaxy collection install -r "$HOMESERVER_DIR/ansible/requirements.yml" -p "$HOMESERVER_DIR/ansible/collections"
 }
 
+# Pulls only when the copy tracks a remote branch; a copied checkout without one is applied as it is.
 update_repo() {
-  if [[ -d $HOMESERVER_DIR/.git ]]; then
+  if git -C "$HOMESERVER_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1; then
     git -C "$HOMESERVER_DIR" pull --ff-only
   else
-    echo "No git remote for $HOMESERVER_DIR yet; applying the copy that was installed from the USB."
+    echo "No git remote to pull from for $HOMESERVER_DIR; applying the copy as it is."
   fi
 }
 
@@ -97,11 +105,35 @@ do_apply() {
   fi
 }
 
+# Runs the wizard; returns 1 when the setup is to be finished by `confirm-network` (SSH address change).
+run_wizard() {
+  local rc=0
+  python3 "$WIZARD" "$@" || rc=$?
+  if [[ $rc -eq 20 ]]; then
+    echo "After reconnecting, run: sudo homeserver confirm-network  (it finishes the setup)"
+    return 1
+  fi
+  [[ $rc -eq 0 ]] || exit "$rc"
+}
+
 cmd_setup() {
   need_root setup "$@"
   take_lock
-  python3 "$WIZARD" "$@"
+  run_wizard "$@" || return 0
   do_apply
+}
+
+# Keeps new network settings; finishes a setup whose SSH session dropped at the address change.
+cmd_confirm_network() {
+  need_root confirm-network
+  python3 "$WIZARD" --confirm-network
+  echo "Network settings kept."
+  if [[ -f $STATE_DIR/apply-after-confirm ]]; then
+    rm -f "$STATE_DIR/apply-after-confirm"
+    take_lock
+    echo "Finishing the setup..."
+    do_apply
+  fi
 }
 
 # Run by homeserver-firstboot.service on the console until setup has succeeded once.
@@ -113,7 +145,7 @@ cmd_firstboot() {
     return
   fi
   if [[ ! -f $ETC/host.yml ]]; then
-    python3 "$WIZARD" || die "setup cancelled. It starts again at the next boot, or run: sudo homeserver setup"
+    run_wizard || return 0
   fi
   do_apply
 }
@@ -452,7 +484,7 @@ main() {
     reset) cmd_reset "$@" ;;
     reset-execute) cmd_reset_execute ;;
     clean) cmd_clean "$@" ;;
-    confirm-network) need_root confirm-network; python3 "$WIZARD" --confirm-network ;;
+    confirm-network) cmd_confirm_network ;;
     revert-network) need_root revert-network; python3 "$WIZARD" --revert-network ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 1 ;;

@@ -35,7 +35,9 @@ elif [[ -n ${REPO_URL:-} ]]; then
 elif [[ -n $source_dir && -f $source_dir/bin/homeserver ]]; then
   # Keeps .git when it's a clone, so `homeserver apply` can pull updates.
   mkdir -p "$DEST"
-  tar -C "$source_dir" --exclude=./build --exclude=./iso.conf --exclude=./secrets.env -cf - . | tar -C "$DEST" -xf -
+  # Owned by root: it runs as root, so your user must not be able to change it.
+  tar -C "$source_dir" --exclude=./build --exclude=./iso.conf --exclude=./secrets.env -cf - . |
+    tar -C "$DEST" --no-same-owner -xf -
 else
   die "set REPO_URL, or run bootstrap.sh from a copy of the repo."
 fi

@@ -14,6 +14,7 @@ import os
 import re
 import secrets as random_secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,10 @@ SETUP_LOG = Path("/var/log/homeserver/setup.log")
 SECRETS_EXAMPLE = Path(__file__).resolve().parent.parent / "secrets.env.example"
 RCLONE_CONF = ETC / "rclone" / "rclone.conf"
 ROOT_SSH_KEY = Path("/root/.ssh/id_ed25519")
+# Written when the network change will cut the SSH session; `homeserver confirm-network` then finishes the setup.
+APPLY_AFTER_CONFIRM = Path("/var/lib/homeserver/apply-after-confirm")
+# Exit code telling `homeserver setup` not to start the install: the session is about to drop.
+EXIT_FINISH_AFTER_CONFIRM = 20
 
 REVERT_UNIT = "homeserver-network-revert"
 REVERT_AFTER_SECONDS = 180
@@ -231,6 +236,16 @@ def render_netplan(net, wifi_passphrase=""):
     return {"network": {"version": 2, "renderer": "networkd", section: {net["interface"]: config}}}
 
 
+def ssh_will_drop(net, ssh_addresses):
+    """Whether applying `net` can cut the SSH session running the wizard: a new static address,
+    or DHCP (the router may hand out another one)."""
+    if not ssh_addresses:
+        return False
+    if net["mode"] == "dhcp":
+        return True
+    return net["address"].split("/")[0] not in ssh_addresses
+
+
 def address_is_taken(interface):
     def is_taken(address):
         if shutil.which("arping"):
@@ -324,12 +339,19 @@ def apply_network(ui, net, wifi_passphrase):
 
     run("systemd-run", f"--unit={REVERT_UNIT}", f"--on-active={REVERT_AFTER_SECONDS}",
         "/usr/local/bin/homeserver", "revert-network")
-    new_ip = net.get("address", "").split("/")[0]
-    if new_ip and new_ip not in ssh_local_addresses() and ssh_local_addresses():
-        ui.message("Network", f"Your SSH connection will drop when the address changes.\n\n"
-                              f"Reconnect with:  ssh <user>@{new_ip}\nthen run:  sudo homeserver confirm-network\n\n"
-                              f"If you don't within {REVERT_AFTER_SECONDS // 60} minutes, the old network settings come back.")
     log(f"network: applying {net['mode']} on {net['interface']}")
+    if ssh_will_drop(net, ssh_local_addresses()):
+        new = net.get("address", "the address your router gives it").split("/")[0]
+        ui.message("Network", f"Your SSH connection will drop now.\n\n"
+                              f"Reconnect with:  ssh <user>@{new}\nthen run:  sudo homeserver confirm-network\n\n"
+                              "That keeps the new settings and finishes the setup. If you don't run it within "
+                              f"{REVERT_AFTER_SECONDS // 60} minutes, the old network settings come back.")
+        APPLY_AFTER_CONFIRM.parent.mkdir(parents=True, exist_ok=True)
+        APPLY_AFTER_CONFIRM.touch()
+        # Keep going when the session hangs up, so netplan isn't killed halfway through.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        run("netplan", "apply")
+        raise SystemExit(EXIT_FINISH_AFTER_CONFIRM)
     run("netplan", "apply")
     address, internet = wait_for_network(net["interface"])
     if ui.yesno("Network", f"Address on {net['interface']}: {address or 'none'}\n"
@@ -369,6 +391,7 @@ def revert_network():
     for saved in NETPLAN_PREVIOUS.glob("*.yaml"):
         shutil.copy2(saved, NETPLAN_DIR / saved.name)
     run("netplan", "apply", check=False)
+    APPLY_AFTER_CONFIRM.unlink(missing_ok=True)
     log("network: rolled back to previous settings")
 
 

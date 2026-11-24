@@ -106,6 +106,22 @@ class RenderNetplanTests(unittest.TestCase):
         self.assertTrue(network["wifis"]["wlp3s0"]["dhcp4"])
 
 
+class SshWillDropTests(unittest.TestCase):
+    STATIC = {"mode": "static", "address": "192.168.18.200/24"}
+
+    def test_new_static_address_drops_the_session(self):
+        self.assertTrue(wizard.ssh_will_drop(self.STATIC, {"192.168.18.57"}))
+
+    def test_same_address_keeps_the_session(self):
+        self.assertFalse(wizard.ssh_will_drop(self.STATIC, {"192.168.18.200"}))
+
+    def test_no_ssh_session_means_console(self):
+        self.assertFalse(wizard.ssh_will_drop(self.STATIC, set()))
+
+    def test_dhcp_may_change_the_address(self):
+        self.assertTrue(wizard.ssh_will_drop({"mode": "dhcp"}, {"192.168.18.57"}))
+
+
 LSBLK = {"blockdevices": [
     {"name": "sda", "path": "/dev/sda", "size": "238G", "type": "disk", "fstype": None, "uuid": None, "mountpoints": [None],
      "children": [

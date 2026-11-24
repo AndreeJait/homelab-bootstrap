@@ -144,3 +144,20 @@ approved: 2026-11-24
   service, every service and stack on the external `homeserver` network, tunnel-target comments name real containers.
 - `ansible-playbook --syntax-check` ok; `ansible-lint --offline` → `production`; shellcheck clean; tunnel `.env`
   render keeps the token's `==`.
+
+### 2026-11-25 — first real run (hand-installed 24.04 server)
+- User hit "another homeserver command is running" right after bootstrap. `take_lock` now names the holder
+  (`fuser` → `ps -o pid,etime,args`) and says how to follow or stop it. Checked with a held lock in a scratch folder.
+  `confirm-network` doesn't take the lock, so a pending network rollback can always be confirmed.
+- Bug found on the real server: choosing a new static address over SSH dropped the session while the wizard
+  waited for "Keep these settings?", so `homeserver apply` never ran (Docker missing, setup not finished) and the
+  dead wizard kept the lock. Fix: when the change can cut the session (`ssh_will_drop`: new static address, or DHCP),
+  the wizard writes `/var/lib/homeserver/apply-after-confirm`, shows the reconnect instructions, ignores SIGHUP while
+  `netplan apply` runs, and exits 20; `homeserver setup`/`firstboot` then stop without starting the install, and
+  `homeserver confirm-network` keeps the settings and runs the apply. A rollback removes the marker.
+  Tests: 4 new `ssh_will_drop` cases → 52 OK; shellcheck clean.
+- Bug found on the real server: `bootstrap.sh` copied the Mac checkout with `.git` but no remote, so `git pull`
+  failed and `homeserver apply` stopped before Ansible. `update_repo` now pulls only when the branch has an
+  upstream, otherwise applies the copy. `bootstrap.sh` extracts with `--no-same-owner` so `/opt/homeserver` is
+  root-owned. Checked in a scratch folder: copy without upstream → applied as is; clone with upstream → pulled;
+  copy without `.git` → applied as is. shellcheck clean.

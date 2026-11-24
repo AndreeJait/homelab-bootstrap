@@ -150,9 +150,11 @@ Changed when porting:
   `/etc/homeserver/netplan-previous/`; cloud-init network config is disabled; `netplan generate` must pass.
 - Rollback (AC-4): `systemd-run --on-active=180 homeserver revert-network` is scheduled, then
   `netplan apply`. The wizard shows the new address and whether the internet works; "keep" stops the timer.
-  If an SSH session is on an address that's going away (`ss` shows sessions; env vars don't survive sudo),
-  the wizard first says: reconnect to the new address and run `sudo homeserver confirm-network`
-  within 3 minutes. `netplan try` isn't used because its confirmation has to come from the session that dies.
+  If the change can cut the SSH session (a new static address, or DHCP; `ss` shows sessions since env vars
+  don't survive sudo), the wizard says to reconnect and run `sudo homeserver confirm-network` within 3 minutes,
+  writes `/var/lib/homeserver/apply-after-confirm`, applies netplan with SIGHUP ignored and exits 20 without
+  starting the install; `confirm-network` then keeps the settings and runs `homeserver apply` (found on the first
+  real server: before this, setup stopped half-done when the session dropped). `netplan try` isn't used because its confirmation has to come from the session that dies.
 
 ### Ansible runtime
 - `ansible/ansible.cfg` (via `ANSIBLE_CONFIG`) and `ansible/requirements.yml`: Ubuntu's `ansible-core` has no
