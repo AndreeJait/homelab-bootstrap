@@ -101,8 +101,9 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
 
 ### Existing laptops: adopt, reset, clean
 - **AC-12 Adopt existing laptop.** A server not installed from the ISO joins with one command
-  (`curl .../bootstrap.sh | sudo bash`): installs git + ansible, clones the repo, puts `homeserver`
-  on the PATH, changes nothing else, then offers to run `homeserver setup`.
+  (`curl .../bootstrap.sh | sudo REPO_URL=<git URL> bash`, or `sudo ./bootstrap.sh` from a copy of the repo):
+  installs git + ansible, puts the repo in `/opt/homeserver` and `homeserver` on the PATH, installs the same
+  first-boot hooks a USB install has, changes nothing else, then offers to run `homeserver setup`.
 - **AC-13 Reset plan first.** `sudo homeserver reset` first prints exactly what will be removed
   (containers, images, volumes, folders, packages, services, config files, users) and changes nothing.
   `--dry-run` stops there.
@@ -181,5 +182,6 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
 
 ## Open questions
 
-- Q12: Where will this repo live (GitHub? private?) so the server can `git pull` updates? Until then
-  `homeserver apply` uses the copy installed from the USB, and updating means rebuilding the USB or copying files.
+- Q12: Where will this repo live (GitHub? private?) so the server can `git pull` updates? Partly answered in code:
+  `bootstrap.sh` clones from `REPO_URL` (then `apply` and `reset` pull). A USB install still gets a copy
+  without `.git`, so updating it means rebuilding the USB or copying files until the remote is decided.

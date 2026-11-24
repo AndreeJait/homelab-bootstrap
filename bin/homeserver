@@ -7,6 +7,7 @@ ETC=/etc/homeserver
 LOG_DIR=/var/log/homeserver
 SETUP_DONE=$ETC/.setup-done
 WIZARD=$HOMESERVER_DIR/bin/setup-wizard
+RESET=$HOMESERVER_DIR/bin/reset
 export ANSIBLE_CONFIG=$HOMESERVER_DIR/ansible/ansible.cfg
 RESTIC_ETC=$ETC/restic            # one <destination>.env per backup destination, written by Ansible
 DUMP_DIR=/srv/homeserver/backups/db
@@ -26,7 +27,13 @@ Usage: homeserver <command>
   backup-info                   repository URIs and password, for connecting Backrest's UI
   db-dump                       only dump the labelled databases to /srv/homeserver/backups/db
   restore [destination]         restore app data and databases from a backup
-  logs [provision|setup|backup] show a log (default: provision)
+  reset [--dry-run] [--reconfigure] [--keep|--clean|--remove PATH] [--backup-to DIR] [--confirm HOSTNAME]
+                                wipe back to a fresh Ubuntu (apps, users, extra packages, chosen folders),
+                                then set everything up again. Shows the plan and asks first.
+  clean [--dry-run] [--keep|--clean|--remove PATH] [--backup-to DIR] [--confirm HOSTNAME]
+                                empty or delete chosen folders only
+  logs [provision|setup|backup|reset|clean]
+                                show a log (default: provision)
   confirm-network               keep new network settings (otherwise they roll back after 3 minutes)
 USAGE
 }
@@ -341,6 +348,59 @@ cmd_restore() {
   echo "Restore finished. Check your apps, then run: sudo homeserver status"
 }
 
+# ---------- reset and clean (spec AC-13 – AC-21, AC-27) ----------
+
+cmd_reset() {
+  need_root reset "$@"
+  take_lock
+  local rc=0
+  python3 "$RESET" reset "$@" || rc=$?
+  [[ $rc -eq 10 ]] && return 0   # dry run or cancelled
+  [[ $rc -eq 0 ]] || return "$rc"
+  # The wipe runs as its own unit so it keeps going if this SSH session or the tunnel drops (AC-16).
+  exec 9>&-
+  mkdir -p "$LOG_DIR"
+  echo "=== reset $(date -Is)" >> "$LOG_DIR/reset.log"
+  systemd-run --unit=homeserver-reset --collect /usr/local/bin/homeserver reset-execute
+  echo "Reset started. It keeps going if you disconnect; follow it later with: homeserver logs reset"
+  tail -n 0 -F "$LOG_DIR/reset.log" &
+  local tail_pid=$!
+  while systemctl is-active --quiet homeserver-reset; do sleep 2; done
+  sleep 1
+  kill "$tail_pid"
+  grep '^=== reset result' "$LOG_DIR/reset.log" | tail -n 1
+}
+
+cmd_reset_execute() {
+  need_root reset-execute
+  mkdir -p "$LOG_DIR"
+  exec >> "$LOG_DIR/reset.log" 2>&1
+  take_lock
+  if ! python3 "$RESET" execute reset; then
+    echo "=== reset result failed: see the step above; run sudo homeserver reset again after fixing it"
+    return 1
+  fi
+  # --reconfigure removed the answers: the setup questions come back instead of an apply.
+  # do_apply exits on failure, so it runs in a subshell to still write the result line.
+  if [[ ! -f $ETC/host.yml ]] || (do_apply); then
+    echo "=== reset result ok"
+  else
+    echo "=== reset result failed: apply; run sudo homeserver apply"
+    return 1
+  fi
+}
+
+cmd_clean() {
+  need_root clean "$@"
+  take_lock
+  local rc=0
+  python3 "$RESET" clean "$@" || rc=$?
+  [[ $rc -eq 10 ]] && return 0
+  [[ $rc -eq 0 ]] || return "$rc"
+  mkdir -p "$LOG_DIR"
+  { echo "=== clean $(date -Is)"; python3 "$RESET" execute clean; } 2>&1 | tee -a "$LOG_DIR/clean.log"
+}
+
 cmd_status() {
   echo "Host:     $(hostname)"
   if [[ -f $SETUP_DONE ]]; then
@@ -374,7 +434,7 @@ cmd_status() {
 
 cmd_logs() {
   local name=${1:-provision}
-  [[ $name == provision || $name == setup || $name == backup ]] || die "logs: choose provision, setup or backup"
+  [[ $name =~ ^(provision|setup|backup|reset|clean)$ ]] || die "logs: choose provision, setup, backup, reset or clean"
   [[ -r $LOG_DIR/$name.log ]] || die "no $name log yet (or run with sudo)"
   tail -n 200 "$LOG_DIR/$name.log"
 }
@@ -392,6 +452,9 @@ main() {
     backup-info) cmd_backup_info ;;
     db-dump) cmd_db_dump ;;
     restore) cmd_restore "$@" ;;
+    reset) cmd_reset "$@" ;;
+    reset-execute) cmd_reset_execute ;;
+    clean) cmd_clean "$@" ;;
     confirm-network) need_root confirm-network; python3 "$WIZARD" --confirm-network ;;
     revert-network) need_root revert-network; python3 "$WIZARD" --revert-network ;;
     -h|--help|help) usage ;;

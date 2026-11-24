@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""`homeserver reset` and `homeserver clean`: wipe back to a fresh Ubuntu, or just chosen folders.
+
+Spec: specs/home-server-os, AC-13 – AC-21 and AC-27. `plan` runs interactively (folder picker, plan,
+backup question, hostname confirmation) and writes the plan; `execute` carries it out, detached from the
+SSH session (started by `homeserver reset` through systemd-run). `clean` does the folder part only.
+"""
+import argparse
+import gzip
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import shutil
+import socket
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+_loader = importlib.machinery.SourceFileLoader("setup_wizard", str(Path(__file__).resolve().parent / "setup-wizard"))
+_spec = importlib.util.spec_from_loader("setup_wizard", _loader)
+wizard = importlib.util.module_from_spec(_spec)
+_loader.exec_module(wizard)
+
+ETC = Path("/etc/homeserver")
+STATE = Path("/var/lib/homeserver")
+PLAN_FILE = STATE / "reset-plan.json"
+HOMESERVER_DIR = Path("/opt/homeserver")
+INITIAL_STATUS = Path("/var/log/installer/initial-status.gz")
+ADMIN_UID = 1000
+# Exit code for "nothing to do" (dry run or cancelled), so the caller doesn't start the wipe.
+NOTHING_TO_DO = 10
+
+# Needed to reach the server and to re-run the setup; never purged even if installed later.
+NEVER_PURGE = {"openssh-server", "openssh-client", "sudo", "git", "ansible-core", "python3", "python3-yaml",
+               "whiptail", "netplan.io", "cloud-init"}
+# Conffiles of these packages are left alone: restoring them could cut off SSH.
+KEEP_CONFFILES_OF = {"openssh-server", "openssh-client"}
+# What the roles write outside /etc/homeserver; `homeserver apply` writes them again.
+MANAGED_FILES = [
+    "/etc/systemd/logind.conf.d/homeserver.conf", "/etc/default/grub.d/90-homeserver.cfg",
+    "/etc/tmpfiles.d/homeserver-battery.conf", "/etc/apt/apt.conf.d/20auto-upgrades",
+    "/etc/apt/sources.list.d/docker.sources", "/etc/apt/keyrings/docker.asc",
+    "/etc/apt/sources.list.d/cloudflared.sources", "/usr/share/keyrings/cloudflare-public-v2.gpg",
+    "/etc/docker",
+]
+# The SSH drop-in stays: removing it mid-reset would turn password logins back on until apply.
+KEEP_UNITS = {"homeserver-firstboot.service"}
+SLEEP_TARGETS = ["sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target", "suspend-then-hibernate.target"]
+
+DEFAULT_ACTIONS = {
+    "/srv/homeserver/data": "clean",
+    "/srv/homeserver/stacks": "remove",
+    "/srv/homeserver/user-stacks": "clean",
+    "/srv/homeserver/backups": "clean",
+    "/srv/homeserver/backrest": "remove",
+    "/srv/homeserver/restore": "remove",
+}
+# Folders whose subfolders are offered in the picker (decision Q8: defaults are remove or clean, never keep).
+CANDIDATE_PARENTS = ["/srv", "/srv/homeserver", "/opt", "/data", "/mnt"]
+# Anything inside these trees is the operating system, not data.
+SYSTEM_TREES = ["/etc", "/usr", "/boot", "/proc", "/sys", "/dev", "/run", "/var/lib/dpkg", "/var/lib/apt"]
+
+
+def run(*cmd, check=True):
+    return subprocess.run(cmd, check=check, capture_output=True, text=True)
+
+
+def say(message):
+    print(message, flush=True)
+
+
+# ---------- pure helpers (unit-tested) ----------
+
+def parse_dpkg_status(text):
+    """Installed package names from a dpkg status file (e.g. the installer's initial-status)."""
+    installed, name = set(), None
+    for line in text.splitlines():
+        if line.startswith("Package: "):
+            name = line.split(": ", 1)[1].strip()
+        elif line.startswith("Status: ") and line.split(": ", 1)[1].split()[-1] == "installed" and name:
+            installed.add(name)
+    return installed
+
+
+def packages_to_purge(manual, initial):
+    """Manually installed since the install, minus what reset must keep. Their dependencies go with autoremove."""
+    names = {m.split(":")[0] for m in manual}
+    return sorted(n for n in names - initial - NEVER_PURGE if not n.startswith("linux-"))
+
+
+def changed_conffiles(verify_output):
+    """Config files `dpkg --verify` reports as changed or missing (marked with c)."""
+    paths = []
+    for line in verify_output.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] == "c":
+            paths.append(parts[2])
+    return paths
+
+
+def users_to_remove(entries, admin_uid=ADMIN_UID):
+    """Regular accounts (UID 1000–59999) other than the admin."""
+    return sorted(name for name, uid in entries if 1000 <= uid < 60000 and uid != admin_uid)
+
+
+def refusal(path, protected):
+    """Why `path` can't be cleaned or removed, or None (AC-20). Symlinks and `..` are resolved first.
+    A protected path can't be touched itself, from inside, or by picking a folder that contains it."""
+    if not os.path.isabs(path):
+        return "use a full path starting with /"
+    real = os.path.realpath(path)
+    for p in protected:
+        if real == p or real.startswith(p + "/") or p.startswith(real.rstrip("/") + "/"):
+            return f"{real} is, is inside, or contains {p}, which reset keeps"
+    for tree in SYSTEM_TREES:
+        if real == tree or real.startswith(tree + "/"):
+            return f"{real} is part of the operating system"
+    return None
+
+
+def effective_action(action, is_mount):
+    # A mount point is never removed or unmounted, only emptied.
+    return "clean" if action == "remove" and is_mount else action
+
+
+def delete_tree(root, keep):
+    """Delete everything under root except the paths in keep (and the folders leading to them)."""
+    root = Path(root)
+    keep = [Path(k) for k in keep]
+    for child in list(root.iterdir()):
+        if any(k == child or child in k.parents for k in keep):
+            if child.is_dir() and not child.is_symlink() and child not in keep:
+                delete_tree(child, keep)
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def apply_folder_actions(folders):
+    """keep/clean/remove each folder. A more specific path's action wins over its parent's."""
+    keep_paths = [f["path"] for f in folders]
+    for folder in sorted(folders, key=lambda f: f["path"].count("/"), reverse=True):
+        path, action = folder["path"], folder["action"]
+        if action == "keep" or not os.path.lexists(path):
+            continue
+        inner = [p for p in keep_paths if p != path and p.startswith(path.rstrip("/") + "/")]
+        delete_tree(path, inner)
+        if action == "remove" and not inner and not os.path.ismount(path):
+            os.rmdir(path)
+        say(f"{action}: {path}")
+
+
+def render_plan(plan):
+    lines = [f"Reset plan for {plan['hostname']}", ""]
+    lines.append("Folders:")
+    for f in plan["folders"]:
+        note = " (mount point: emptied, never unmounted)" if f["mount"] and f["chosen"] == "remove" else ""
+        lines.append(f"  {f['action']:6} {f['path']}  {f['size']}{note}")
+    if plan["mode"] == "reset":
+        lines += ["", f"Docker: remove {plan['containers']} containers, all images, volumes and networks, then Docker itself"]
+        lines.append("Users removed with their home folders: " + (", ".join(plan["users"]) or "none"))
+        if plan["package_baseline"] == "installer":
+            lines.append(f"Packages purged ({len(plan['packages'])}): " + (", ".join(plan["packages"]) or "none"))
+        else:
+            lines.append("Packages: NOT purged (no installer package list on this laptop to compare with)")
+        lines.append("Changed config files restored to the package version: "
+                     + (", ".join(p for paths in plan["conffiles"].values() for p in paths) or "none"))
+        lines.append("Services, timers and cron jobs not from a package: " + (", ".join(plan["units"] + plan["cron"]) or "none"))
+        lines.append("Firewall rules reset; Cloudflare tunnel service removed (the tunnel stays in your dashboard)")
+        lines.append("Kept: admin user, its ~/.ssh, SSH access, /etc/homeserver (setup answers + secrets), network settings")
+        lines.append("Afterwards: " + ("setup questions again (sudo homeserver setup)" if plan["reconfigure"]
+                                      else "`homeserver apply` sets everything up again"))
+    if plan["backup_to"]:
+        lines.append(f"First, back up the folders above and /etc/homeserver to {plan['backup_to']}")
+    return "\n".join(lines)
+
+
+# ---------- reading the system ----------
+
+def admin_home():
+    return Path(pwd.getpwuid(ADMIN_UID).pw_dir)
+
+
+def protected_paths(backup_to=""):
+    # /, /var and /home are covered: they contain one of these.
+    paths = [str(admin_home() / ".ssh"), str(ETC), str(HOMESERVER_DIR), "/mnt/backup",
+             "/var/log/homeserver", str(STATE)]
+    return paths + ([os.path.realpath(backup_to)] if backup_to else [])
+
+
+def folder_size(path):
+    result = subprocess.run(["timeout", "10", "du", "-sh", path], capture_output=True, text=True)
+    return result.stdout.split()[0] if result.returncode == 0 and result.stdout else "?"
+
+
+def candidate_folders(extra):
+    found = dict(DEFAULT_ACTIONS)
+    protected = protected_paths()
+    for parent in CANDIDATE_PARENTS:
+        if os.path.isdir(parent):
+            for child in sorted(Path(parent).iterdir()):
+                # Checked by name first: looking at /mnt/backup would trigger the USB automount.
+                if str(child) in protected or str(child) in CANDIDATE_PARENTS:
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    found.setdefault(str(child), "remove")
+    for child in sorted(admin_home().iterdir()):
+        if child.is_dir() and not child.name.startswith("."):
+            found.setdefault(str(child), "remove")
+    for path, action in extra.items():
+        found[os.path.normpath(path)] = action
+    return {p: a for p, a in found.items() if os.path.lexists(p) and (p in extra or not refusal(p, protected))}
+
+
+def describe_folders(actions):
+    folders = []
+    for path, chosen in sorted(actions.items()):
+        mount = os.path.ismount(path)
+        folders.append({"path": path, "chosen": chosen, "action": effective_action(chosen, mount),
+                        "mount": mount, "size": folder_size(path)})
+    return folders
+
+
+def pick_folders(ui, actions):
+    """Folder picker (AC-18): choose keep/clean/remove per folder, or add one."""
+    while True:
+        items = [(p, f"{a:6} {folder_size(p):>6}" + ("  mount" if os.path.ismount(p) else "")) for p, a in sorted(actions.items())]
+        items += [("+add", "Add another folder"), ("done", "Continue")]
+        choice = ui.menu("Folders", "Choose what happens to each folder.\nclean = empty it, remove = delete it.", items, "done")
+        if choice == "done":
+            return actions
+        if choice == "+add":
+            path = os.path.normpath(ui.input("Folders", "Full path of the folder:"))
+            reason = refusal(path, protected_paths())
+            if reason or not os.path.isdir(path):
+                ui.message("Folders", reason or f"{path} is not a folder.")
+                continue
+            actions[path] = "remove"
+            choice = path
+        actions[choice] = ui.menu(choice, "What should happen to this folder?", [
+            ("keep", "Leave it as it is"), ("clean", "Delete what's inside, keep the folder"),
+            ("remove", "Delete the folder")], actions[choice])
+
+
+def initial_packages():
+    if not INITIAL_STATUS.exists():
+        return None
+    with gzip.open(INITIAL_STATUS, "rt") as f:
+        return parse_dpkg_status(f.read())
+
+
+def owners(path):
+    out = run("dpkg", "-S", path, check=False)
+    if out.returncode != 0:
+        return []
+    return [p.strip().split(":")[0] for p in out.stdout.split(": ", 1)[0].split(",")]
+
+
+def unowned(paths):
+    return [p for p in paths if not owners(p)]
+
+
+def system_plan(packages_purged):
+    passwd = [(p.pw_name, p.pw_uid) for p in pwd.getpwall()]
+    conffiles = {}
+    for path in changed_conffiles(run("dpkg", "--verify", check=False).stdout):
+        for owner in owners(path):
+            if owner not in KEEP_CONFFILES_OF and owner not in packages_purged:
+                conffiles.setdefault(owner, []).append(path)
+    unit_files = [str(p) for p in Path("/etc/systemd/system").glob("*.*")
+                  if p.is_file() and not p.is_symlink() and p.suffix in (".service", ".timer") and p.name not in KEEP_UNITS]
+    cron = unowned([str(p) for p in Path("/etc/cron.d").glob("*") if p.is_file()])
+    if Path("/var/spool/cron/crontabs/root").exists():
+        cron.append("/var/spool/cron/crontabs/root")
+    containers = run("docker", "ps", "-aq", check=False).stdout.split() if shutil.which("docker") else []
+    return {"users": users_to_remove(passwd), "conffiles": conffiles, "units": unowned(unit_files),
+            "cron": cron, "containers": len(containers)}
+
+
+# ---------- plan (interactive) ----------
+
+def build_plan(args, ui, mode):
+    hostname = socket.gethostname()
+    extra = {p: "keep" for p in args.keep} | {p: "clean" for p in args.clean} | {p: "remove" for p in args.remove}
+    for path in extra:
+        reason = refusal(path, protected_paths(args.backup_to or ""))
+        if reason:
+            raise SystemExit(f"Refusing {path}: {reason}")
+    actions = candidate_folders(extra)
+    if ui:
+        actions = pick_folders(ui, actions)
+    plan = {"mode": mode, "hostname": hostname, "created": datetime.now().isoformat(timespec="seconds"),
+            "folders": describe_folders(actions), "backup_to": "", "reconfigure": getattr(args, "reconfigure", False)}
+    if mode == "reset":
+        initial = initial_packages()
+        manual = run("apt-mark", "showmanual").stdout.split()
+        plan["package_baseline"] = "installer" if initial is not None else "missing"
+        plan["packages"] = packages_to_purge(manual, initial) if initial is not None else []
+        plan.update(system_plan(set(plan["packages"])))
+    return plan
+
+
+def ask_backup(ui, plan, backup_to):
+    if backup_to is None and ui and ui.yesno("Backup first?", "Save the folders being cleaned or removed, and /etc/homeserver,\n"
+                                                              "to a USB stick or another disk before wiping?"):
+        backup_to = ui.input("Backup first?", "Folder to write the backup file into (e.g. a mounted USB stick):")
+    if not backup_to:
+        return ""
+    if not os.path.isdir(backup_to):
+        raise SystemExit(f"{backup_to} is not a folder.")
+    real = os.path.realpath(backup_to)
+    for f in plan["folders"]:
+        if f["action"] != "keep" and (real == f["path"] or real.startswith(f["path"].rstrip("/") + "/")):
+            raise SystemExit(f"The backup can't go into {f['path']}, which is being {f['action']}ed.")
+    return real
+
+
+def confirm(ui, plan, given):
+    hostname = plan["hostname"]
+    if given is not None:
+        if given != hostname:
+            raise SystemExit(f"--confirm must be this server's hostname ({hostname}); nothing changed.")
+        return
+    typed = ui.input("Confirm", f"Type the hostname \"{hostname}\" to go ahead:") if ui else input(f"Type the hostname \"{hostname}\" to go ahead: ")
+    if typed.strip() != hostname:
+        raise SystemExit("Cancelled; nothing changed.")
+
+
+def cmd_plan(args, mode):
+    interactive = args.confirm is None and sys.stdin.isatty()
+    if args.confirm is None and not interactive and not args.dry_run:
+        raise SystemExit("Not running in a terminal: pass --confirm=<hostname> (and --backup-to if you want a backup).")
+    ui = (wizard.WhiptailUI() if shutil.which("whiptail") else wizard.TextUI()) if interactive else None
+    try:
+        plan = build_plan(args, ui, mode)
+        text = render_plan(plan)
+        STATE.mkdir(parents=True, exist_ok=True)
+        (STATE / f"{mode}-plan.txt").write_text(text + "\n")
+        say(text)
+        if args.dry_run:
+            return NOTHING_TO_DO
+        if ui:
+            ui.message("Plan", text + f"\n\n(Also saved in {STATE / f'{mode}-plan.txt'})")
+        plan["backup_to"] = ask_backup(ui, plan, args.backup_to)
+        confirm(ui, plan, args.confirm)
+    except wizard.Cancelled:
+        say("Cancelled; nothing changed.")
+        return NOTHING_TO_DO
+    wizard.write_file(PLAN_FILE if mode == "reset" else STATE / "clean-plan.json", json.dumps(plan, indent=2), 0o600)
+    return 0
+
+
+# ---------- execute ----------
+
+def step(name):
+    say(f"\n== {name}")
+
+
+def sh(*cmd, check=True):
+    """Run a command with its output going to the reset log."""
+    say("$ " + " ".join(cmd))
+    return subprocess.run(cmd, check=check)
+
+
+def compose_dirs():
+    return [str(p.parent) for pattern in ("/srv/homeserver/stacks/*/compose.yaml", "/srv/homeserver/user-stacks/*/compose.yaml")
+            for p in Path("/").glob(pattern.lstrip("/"))]
+
+
+def stop_stacks():
+    if shutil.which("docker"):
+        for d in compose_dirs():
+            sh("docker", "compose", "--project-directory", d, "stop", check=False)
+
+
+def start_stacks():
+    if shutil.which("docker"):
+        for d in compose_dirs():
+            sh("docker", "compose", "--project-directory", d, "up", "-d", check=False)
+
+
+def backup_folders(plan):
+    paths = [f["path"] for f in plan["folders"] if f["action"] != "keep" and os.path.exists(f["path"])] + [str(ETC)]
+    target = Path(plan["backup_to"]) / f"homeserver-{plan['mode']}-{plan['hostname']}-{datetime.now():%Y%m%d-%H%M%S}.tar.gz"
+    sh("tar", "-czf", str(target), *paths)
+    say(f"Backup written: {target}")
+
+
+def remove_path(path):
+    p = Path(path)
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p)
+    elif p.exists() or p.is_symlink():
+        p.unlink()
+
+
+def execute(plan):
+    """Each step can run again safely, so an interrupted reset is fixed by running reset again."""
+    step("Stop apps")
+    stop_stacks()
+    if plan["backup_to"]:
+        step("Back up first")
+        backup_folders(plan)  # a failure stops here, before anything is wiped
+    step("Folders")
+    apply_folder_actions(plan["folders"])
+    if plan["mode"] == "clean":
+        step("Start apps")
+        start_stacks()
+        return
+
+    if shutil.which("docker"):
+        step("Docker: containers, images, volumes, networks")
+        ids = run("docker", "ps", "-aq", check=False).stdout.split()
+        if ids:
+            sh("docker", "rm", "-f", *ids, check=False)
+        sh("docker", "system", "prune", "-af", "--volumes", check=False)
+    step("Cloudflare tunnel service and backup timer")
+    for unit in ("cloudflared.service", "homeserver-backup.timer", "homeserver-backup.service"):
+        sh("systemctl", "disable", "--now", unit, check=False)
+    step("Firewall")
+    if shutil.which("ufw"):
+        sh("ufw", "--force", "reset", check=False)
+    step("Files written by the setup")
+    for path in MANAGED_FILES:
+        remove_path(path)
+    sh("systemctl", "unmask", *SLEEP_TARGETS, check=False)
+    step("Services, timers and cron jobs not from a package")
+    for unit in plan["units"]:
+        sh("systemctl", "disable", "--now", Path(unit).name, check=False)
+        remove_path(unit)
+    for path in plan["cron"]:
+        remove_path(path)
+    sh("systemctl", "daemon-reload")
+    step("Users")
+    for user in plan["users"]:
+        sh("loginctl", "terminate-user", user, check=False)
+        sh("pkill", "-KILL", "-u", user, check=False)
+        sh("crontab", "-r", "-u", user, check=False)
+        sh("userdel", "-r", user, check=False)
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    step("Packages")
+    if plan["packages"]:
+        subprocess.run(["apt-get", "purge", "-y", *plan["packages"]], check=True, env=env)
+    subprocess.run(["apt-get", "autoremove", "--purge", "-y"], check=True, env=env)
+    for path in ("/var/lib/docker", "/var/lib/containerd"):
+        remove_path(path)
+    if plan["conffiles"]:
+        step("Config files back to the package version")
+        subprocess.run(["apt-get", "install", "--reinstall", "-y", "-o", "Dpkg::Options::=--force-confask,confnew,confmiss",
+                        *sorted(plan["conffiles"])], check=True, env=env)
+    if (HOMESERVER_DIR / ".git").exists():
+        step("Fresh copy of the repo")
+        # Without network or an upstream branch the current copy is used; that's not worth stopping for.
+        if sh("git", "-C", str(HOMESERVER_DIR), "fetch", "--prune", check=False).returncode == 0:
+            sh("git", "-C", str(HOMESERVER_DIR), "reset", "--hard", "@{upstream}", check=False)
+        sh("git", "-C", str(HOMESERVER_DIR), "clean", "-fdx", check=False)
+    if plan["reconfigure"]:
+        for path in (ETC / "host.yml", ETC / ".setup-done"):
+            remove_path(path)
+        say("\nSetup questions come back at the next boot or SSH login (or run: sudo homeserver setup).")
+
+
+def cmd_execute(mode):
+    plan_file = PLAN_FILE if mode == "reset" else STATE / "clean-plan.json"
+    plan = json.loads(plan_file.read_text())
+    execute(plan)
+    plan_file.unlink()
+    say(f"\n== {mode} finished")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Reset the home server to a fresh Ubuntu, or clean chosen folders.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("reset", "clean"):
+        p = sub.add_parser(name)
+        p.add_argument("--dry-run", action="store_true", help="show the plan and change nothing")
+        p.add_argument("--confirm", metavar="HOSTNAME", help="run without questions; must match the hostname")
+        p.add_argument("--keep", action="append", default=[], metavar="PATH")
+        p.add_argument("--clean", action="append", default=[], metavar="PATH")
+        p.add_argument("--remove", action="append", default=[], metavar="PATH")
+        p.add_argument("--backup-to", metavar="FOLDER")
+        if name == "reset":
+            p.add_argument("--reconfigure", action="store_true", help="ask the setup questions again afterwards")
+    ex = sub.add_parser("execute")
+    ex.add_argument("mode", choices=["reset", "clean"])
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        raise SystemExit("Run it with sudo.")
+    if args.command == "execute":
+        return cmd_execute(args.mode)
+    return cmd_plan(args, args.command)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

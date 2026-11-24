@@ -21,9 +21,9 @@ approved: 2026-11-24
 - [ ] T9 Test in a VM (QEMU/UTM) for both 24.04 and 26.04 — the on-device check for T2–T8d: build ISO, install offline, wizard (DHCP + static + wrong IP rollback), check every AC; run `homeserver apply` twice → `changed=0`; back up to MinIO (local S3) + a folder, wipe VM, restore, check app data and DBs — all ACs
 - [ ] T10 Test on the real laptop: lid closed 30 min, reboot, tunnel back; real backup to USB disk + Google Drive and restore of one app — AC-4, AC-5, AC-7, AC-30, AC-32
 
-- [ ] T11 `bootstrap.sh` (adopt) — AC-12 — `bootstrap.sh`
-- [ ] T12 `homeserver reset`: plan builder, user removal (AC-27), `--reconfigure`, hostname prompt, backup, systemd-run re-exec, wipe steps, re-apply — AC-13 – AC-17 — `bin/homeserver`, `ansible/reset.yml`
-- [ ] T12b Folder picker (whiptail + text fallback), `reset_folders` defaults, protected-path check, `homeserver clean` — AC-18 – AC-21 — `bin/homeserver`, `ansible/group_vars/all.yml`
+- [x] T11 `bootstrap.sh` (adopt) — AC-12 — `bootstrap.sh` (on-device test in T13)
+- [x] T12 `homeserver reset`: plan builder, user removal (AC-27), `--reconfigure`, hostname prompt, backup, systemd-run re-exec, wipe steps, re-apply — AC-13 – AC-17 — `bin/homeserver`, `ansible/reset.yml` (on-device test in T13)
+- [x] T12b Folder picker (whiptail + text fallback), defaults in `bin/reset`, protected-path check, `homeserver clean` — AC-18 – AC-21 — `bin/homeserver`, `ansible/group_vars/all.yml` (on-device test in T13)
 - [ ] T13 Test reset in a VM that was "messed up" on purpose (extra packages, containers, users, edited netplan); verify plan output, wrong-hostname abort, SSH-drop survival, keep/clean/remove per folder, protected paths refused, symlink to `/etc` refused, mount point never removed, and that AC-4 – AC-9 pass after — AC-13 – AC-17
 
 ## Verification log
@@ -110,3 +110,23 @@ approved: 2026-11-24
   `backup-usb.ok`; the snapshot contains the dump; `backup-info` prints URI + password; second run ok with
   2 snapshots kept. `restore_dumps` replaced a changed live DB with the dump and removed stale `-wal`/`-shm`.
   Full `restic restore --target /` needs root (lchown) → verified in T9.
+
+### 2026-11-24 — T11, T12, T12b
+- `bootstrap.sh`: Ubuntu 24.04/26.04 check, installs git/ansible-core/whiptail/python3-yaml, `REPO_URL` clone or copy
+  of its own folder (keeps `.git`), first-boot hooks, setup prompt read from `/dev/tty` so `curl | bash` works.
+- `bin/reset` (plan/execute) + `homeserver reset|reset-execute|clean`; reset's wipe runs in
+  `systemd-run --unit=homeserver-reset` and the caller follows the log.
+- Design adjustments recorded in design.md: no package purge when the installer's package list is missing
+  (instead of guessing); openssh conffiles and the SSH drop-in are kept; folder defaults live in `bin/reset`
+  (`DEFAULT_ACTIONS`) instead of `group_vars`; `--reconfigure` brings the first-boot questions back instead of
+  running the wizard inside the detached unit (no terminal there).
+- `python3 -B -m unittest discover -s tests` → 45 tests OK. New `tests/test_reset.py`: installed-package parsing
+  from dpkg status, purge list (keeps git/ansible-core/linux-*, strips `:amd64`), changed-conffile parsing,
+  users to remove (admin, system and nobody kept), protected paths (13 refused incl. `/`, `/home/<admin>`,
+  `/opt`, `/opt/homeserver/bin`, `/mnt/backup`, `/etc/ssh`, a relative path, a symlink to `/etc`,
+  `/srv/../etc/homeserver`; 5 data paths allowed), mount point remove → clean, folder actions on a scratch tree
+  (clean keeps the folder, remove doesn't follow a symlink out, a kept subfolder survives its parent's
+  remove/clean, missing folders are skipped), plan text for reset/clean/missing installer list.
+- `shellcheck bin/homeserver bootstrap.sh` → clean.
+- Not verified yet (needs root on a messed-up VM, T13): plan building on a real system, the picker screens,
+  apt purge/reinstall, user removal, the detached unit surviving an SSH drop, re-apply afterwards.

@@ -43,7 +43,8 @@ home-server-os/
 ├── scripts/
 │   └── build-iso.sh          # runs xorriso in a Docker container (works on macOS)
 ├── bin/
-│   ├── homeserver            # setup | apply | reset | clean | status | logs
+│   ├── homeserver            # setup | apply | status | logs | backup | restore | reset | clean
+│   ├── reset                 # plan + execute for reset/clean (Python)
 │   └── setup-wizard          # whiptail screens for `homeserver setup`  (installed to /usr/local/bin)
 ├── bootstrap.sh              # adopt an existing Ubuntu laptop (AC-12)
 ├── ansible/
@@ -238,75 +239,78 @@ result in `/etc/issue.d/homeserver.issue` (shown above the console login).
 Each role uses Ansible modules (not shell) so a second run reports `changed=0`.
 `homeserver status` shows service health, tunnel status and running stacks.
 
-### Adopt & reset an existing laptop (AC-12 – AC-17)
-
-Two commands, so an already-running laptop never needs the USB:
+### Adopt & reset an existing laptop (AC-12 – AC-21, AC-27)
 
 ```
-curl -fsSL <repo>/bootstrap.sh | sudo bash   # adopt: git + ansible + repo + homeserver CLI
-sudo homeserver reset                        # plan → type hostname → backup? → wipe → apply
+curl -fsSL <raw URL>/bootstrap.sh | sudo REPO_URL=<git URL> bash   # or: sudo ./bootstrap.sh from a copy
+sudo homeserver reset [--dry-run] [--reconfigure]                   # plan → folders → backup? → hostname → wipe → apply
+sudo homeserver clean                                               # same picker and confirmation, folders only
 ```
 
-**What "fresh" means** — the reference is what Ubuntu itself installed:
-- Packages: `/var/log/installer/` holds the package state from install time (`initial-status.gz`;
-  to verify on 24.04 and 26.04). Packages installed since then that the repo doesn't declare are purged.
-  Fallback if that file is missing: `apt-mark showmanual` minus the `ubuntu-server` metapackage's dependencies.
-- Config: files the playbook manages are removed (netplan `60-homeserver.yaml`, logind drop-in,
-  UFW rules → `ufw --force reset`, `/etc/docker`, `/etc/cloudflared`, cron/systemd units we installed).
-  Changed files that belong to packages are restored from the package
-  (`dpkg --verify` finds them, `apt-get install --reinstall -o Dpkg::Options::=--force-confask,confnew`).
-- Docker: all containers, images, volumes, networks removed, then Docker purged with `/var/lib/docker`.
-- cloudflared: service uninstalled, `/etc/cloudflared` removed (the tunnel itself stays in the
-  Cloudflare dashboard, so the token from secrets works again).
-- Folders: whatever the folder picker chose (AC-18); `/opt/homeserver` is always re-cloned fresh.
-- Users (AC-27): every user with UID ≥ 1000 except the admin and `nobody` — processes killed
-  (`loginctl terminate-user`, `pkill -u`), crontab removed, `userdel -r`. Listed in the plan with home size.
+**bootstrap.sh** checks Ubuntu 24.04/26.04, installs `git ansible-core whiptail python3-yaml`, puts the repo in
+`/opt/homeserver` (`git clone $REPO_URL`, or a copy of the folder it runs from, keeping `.git`), links
+`/usr/local/bin/homeserver`, installs `homeserver-firstboot.service` + the SSH profile hook (inert once setup is
+done), then asks (on `/dev/tty`, so it works piped) whether to run `homeserver setup`.
+
+**bin/reset** (Python, reuses the wizard's whiptail/text UI) has three parts:
+- `reset|clean` (interactive, holds the homeserver lock): builds the plan, folder picker, shows the plan
+  (also saved to `/var/lib/homeserver/<mode>-plan.txt`), asks about a backup, asks for the hostname
+  (or `--confirm=<hostname>`; required when not in a terminal), writes `/var/lib/homeserver/<mode>-plan.json`.
+  `--dry-run` stops after showing the plan.
+- `homeserver reset` then releases the lock and starts `systemd-run --unit=homeserver-reset homeserver reset-execute`,
+  following `/var/log/homeserver/reset.log` until the unit ends; disconnecting doesn't stop it (AC-16).
+- `execute` (in that unit, lock taken again): runs the plan, then `homeserver apply` unless `--reconfigure`
+  removed `host.yml` + `.setup-done` (then the setup questions come back at the next boot or SSH login).
+  Ends with `=== reset result ok|failed: …`. `clean` executes in the foreground and restarts the apps.
+
+**What "fresh" means**
+- Packages: purge `apt-mark showmanual` minus the installer's list (`/var/log/installer/initial-status.gz`, dpkg
+  status format) minus a keep set (openssh, sudo, git, ansible-core, python3, python3-yaml, whiptail, netplan.io,
+  cloud-init, `linux-*`), then `autoremove --purge`. If the installer list is missing (some adopted laptops),
+  packages are **not** purged and the plan says so, rather than guessing. (Replaces the earlier
+  "showmanual minus ubuntu-server dependencies" fallback, which could purge things the system needs.)
+- Changed or missing conffiles (`dpkg --verify`, `c` marker) are restored with
+  `apt-get install --reinstall -o Dpkg::Options::=--force-confask,confnew,confmiss`, except openssh's (SSH access)
+  and those of packages being purged.
+- Docker: all containers removed, `docker system prune -af --volumes`, Docker purged with the packages, then
+  `/var/lib/docker` and `/var/lib/containerd` deleted.
+- cloudflared and the backup timer disabled; `ufw --force reset`; files the roles wrote are removed
+  (logind/grub/tmpfiles drop-ins, auto-upgrades, Docker/Cloudflare apt sources + keys, `/etc/docker`); sleep targets unmasked.
+- Services/timers in `/etc/systemd/system` and files in `/etc/cron.d` that no package owns (`dpkg -S`), plus root's
+  crontab, are disabled and deleted; `homeserver-firstboot.service` is kept.
+- Users (AC-27): every account with UID 1000–59999 except the admin (UID 1000): `loginctl terminate-user`,
+  `pkill -KILL`, `crontab -r`, `userdel -r`.
+- Repo: if `/opt/homeserver` is a clone: `git fetch` → `reset --hard @{upstream}` → `clean -fdx` (skipped quietly offline).
+
+**Kept on purpose (AC-16):** admin user + `~/.ssh`, the SSH drop-in (removing it mid-reset would re-enable
+passwords until apply), hostname, `/etc/homeserver/` (answers + secrets), the netplan file, `/var/log/homeserver`,
+`/var/lib/homeserver`, the data-disk fstab entry.
 
 **Folder picker (AC-18 – AC-21)**
+- Candidates: the defaults below, every folder directly under `/srv`, `/srv/homeserver`, `/opt`, `/data`, `/mnt`,
+  the admin's non-hidden home folders (default remove), and any `--keep/--clean/--remove` path. Each row shows the
+  action, `du -sh` size (10 s limit) and "mount". Select a row to change keep/clean/remove; "+add" adds a path.
 
-Candidates = `reset_folders` from `group_vars` + every top-level dir under `/srv`, `/opt`, `/data`, `/mnt`
-+ non-hidden dirs in the admin's home folder + any `--keep/--clean/--remove` path. Each row shows size (`du -sh`)
-and owner. UI is `whiptail` (in Ubuntu Server by default) with a plain-text prompt fallback:
+  | Folder | Default |
+  | --- | --- |
+  | `/srv/homeserver/data` | clean |
+  | `/srv/homeserver/stacks` | remove (re-created by apply) |
+  | `/srv/homeserver/user-stacks` | clean |
+  | `/srv/homeserver/backups` | clean (decision Q10) |
+  | `/srv/homeserver/backrest`, `/srv/homeserver/restore` | remove |
+  | anything else found | remove (a mount point: clean) |
 
-```
- Folder                         Size   Action
- /srv/homeserver/data/uptime    120M   [clean ]
- /srv/homeserver/data/beszel     40M   [clean ]
- /srv/homeserver/backups        8.2G   [keep  ]
- /home/andree/projects          2.1G   [keep  ]
- /mnt/external (mount)          1.1T   [keep  ]   remove → acts as clean
- + add path...
-```
-
-```yaml
-# group_vars/all.yml
-reset_folders:            # defaults are only remove or clean (decision Q8)
-  - { path: /srv/homeserver/data,    default: clean }    # mount point if on a data disk → clean
-  - { path: /srv/homeserver/stacks,  default: remove }   # re-created by apply
-  - { path: /srv/homeserver/backups, default: clean }
-  - { path: /opt,                    default: clean }    # except /opt/homeserver (re-cloned)
-  - { path: "~admin/*",              default: clean }    # non-hidden dirs; ~/.ssh protected
-```
-
-- **clean** = `find PATH -mindepth 1 -delete` (keeps the dir, owner and mode). **remove** = `rm -rf PATH`.
-- Paths are resolved with `realpath` before checking the protected list (AC-20).
-- Order: stop stacks → back up (if chosen) → folder actions → rest of the reset.
-- `homeserver clean` = picker + plan + hostname prompt + folder actions only (AC-19), then restarts the
-  stacks it stopped.
-
-**Kept on purpose (AC-16):** admin user + `~/.ssh`, `openssh-server`, hostname,
-`/etc/homeserver/` (`host.yml` + `secrets.env`, needed to re-setup), the network config while wiping
-(re-rendered from `host.yml` at the end), the reset/provision logs.
-
-**Flow**
-1. Compute the plan (pure read), print it grouped by category, write it to `reset-plan.txt`.
-2. Prompt: `Type the hostname "<name>" to wipe and re-setup:`; anything else aborts with no change.
-3. Folder picker (AC-18), then offer backup (AC-17) → `tar` to the given path; reset refuses to back up to the disk being wiped.
-4. Re-exec itself with `systemd-run --unit=homeserver-reset --collect` so it survives the SSH
-   session and the tunnel going down (AC-16); the caller can follow with `homeserver logs reset`.
-5. Wipe in order: stacks → Docker → cloudflared → firewall → managed config → extra packages
-   (`apt-get purge` + `autoremove`) → folders. Each step is idempotent, so an interrupted reset is re-run.
-6. `git clone` fresh repo, `homeserver apply`, then print the same pass/fail summary as first boot.
+- Protected (AC-20): `~/.ssh`, `/etc/homeserver`, `/opt/homeserver`, `/mnt/backup`, `/var/log/homeserver`,
+  `/var/lib/homeserver`, the backup target: refused if picked, if inside one, or if containing one (so `/`, `/home`,
+  `/var`, `/opt` are refused too). Everything inside `/etc`, `/usr`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`,
+  `/var/lib/dpkg`, `/var/lib/apt` is refused. Paths are resolved with `realpath` first. `/mnt/backup` is skipped by
+  name before any `stat`, so listing folders never wakes the USB automount.
+- Executing: deepest path first; a folder with a more specific path inside keeps that path (and the folders
+  leading to it). clean = delete contents; remove = delete the folder; a mount point is only emptied, never
+  unmounted. Symlinks are deleted, not followed.
+- Backup before wiping (AC-17): `tar -czf <dir>/homeserver-<mode>-<host>-<time>.tar.gz` of every non-keep folder +
+  `/etc/homeserver`; the target can't be inside a folder being cleaned or removed. It runs first in `execute`;
+  if it fails, nothing is wiped.
 
 **Why not snapshot/rollback instead?** A Btrfs/LVM snapshot of the fresh install would make reset
 instant, but only works for laptops installed from the ISO with that layout; the current laptop
