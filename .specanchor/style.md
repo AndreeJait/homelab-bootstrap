@@ -6,7 +6,7 @@ Agents: read this before writing code. General rules come from the `specanchor` 
 <!-- specanchor:detected:start -->
 ## Detected (by `specanchor scan`, do not edit)
 
-- Languages: Shell (2 files)
+- Languages: Shell (3 files), Python (1 files)
 
 ### Check commands
 
@@ -14,6 +14,16 @@ Agents: read this before writing code. General rules come from the `specanchor` 
 <!-- specanchor:detected:end -->
 
 ## House style
+
+- Shell: `set -euo pipefail`, functions, `die`/`fail` helpers for errors; must pass shellcheck.
+- Python (`bin/setup-wizard`): stdlib + PyYAML only (both ship with Ubuntu Server); pure functions get unit tests.
+- Ansible: `ansible.builtin` modules first, FQCNs, role-prefixed variables; must pass ansible-lint `production`.
+
+### Check commands
+
+- `shellcheck bin/homeserver scripts/build-iso.sh system/homeserver-profile.sh .githooks/pre-commit`
+- `python3 -B -m unittest discover -s tests`
+- `cd ansible && ansible-playbook --syntax-check -i localhost, site.yml && ansible-lint --offline site.yml roles`
 
 <!-- Short rules that lint can't check. One line each. Examples:
 - Services return `Result<T>`, never throw.

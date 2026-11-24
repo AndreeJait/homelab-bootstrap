@@ -7,6 +7,7 @@ ETC=/etc/homeserver
 LOG_DIR=/var/log/homeserver
 SETUP_DONE=$ETC/.setup-done
 WIZARD=$HOMESERVER_DIR/bin/setup-wizard
+export ANSIBLE_CONFIG=$HOMESERVER_DIR/ansible/ansible.cfg
 
 usage() {
   cat <<'USAGE'
@@ -40,8 +41,11 @@ take_lock() {
 }
 
 install_tools() {
-  command -v git >/dev/null && command -v ansible-playbook >/dev/null && return
-  apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q git ansible-core
+  if ! command -v git >/dev/null || ! command -v ansible-playbook >/dev/null; then
+    apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q git ansible-core || return
+  fi
+  # Ubuntu's ansible-core ships without collections; already-installed ones are skipped.
+  ansible-galaxy collection install -r "$HOMESERVER_DIR/ansible/requirements.yml" -p "$HOMESERVER_DIR/ansible/collections"
 }
 
 update_repo() {

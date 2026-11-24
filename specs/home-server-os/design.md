@@ -51,8 +51,7 @@ home-server-os/
 │   ├── group_vars/all.yml    # shared defaults: timezone, enabled stacks, reset_folders
 │   │                         # per machine: /etc/homeserver/host.yml (wizard answers)
 │   └── roles/
-│       ├── base/             # packages, timezone, unattended-upgrades, SSH hardening
-│       ├── network/          # netplan
+│       ├── base/             # admin user + secrets facts, packages, timezone, unattended-upgrades, SSH
 │       ├── power/            # lid, sleep, backlight, battery threshold
 │       ├── docker/
 │       ├── firewall/         # ufw
@@ -155,28 +154,46 @@ Changed when porting:
   the wizard first says: reconnect to the new address and run `sudo homeserver confirm-network`
   within 3 minutes. `netplan try` isn't used because its confirmation has to come from the session that dies.
 
+### Ansible runtime
+- `ansible/ansible.cfg` (via `ANSIBLE_CONFIG`) and `ansible/requirements.yml`: Ubuntu's `ansible-core` has no
+  collections, so `homeserver apply` installs `community.general` (>=9,<11; `timezone`, `ufw`) into
+  `ansible/collections/` (gitignored, excluded from the ISO). Needs galaxy.ansible.com on first apply.
+- `base` sets two facts other roles use: `base_admin_user` (the UID 1000 account the installer created) and
+  `base_secrets` (parsed from `/etc/homeserver/secrets.env`, `no_log`). SSH drop-in is `10-homeserver.conf`
+  (sshd keeps the first value it reads, so it wins over the installer's `50-cloud-init.conf`), validated with
+  `sshd -t`; reloaded with `systemctl try-reload-or-restart` because sshd is socket-activated on 24.04+.
+
 ### Power (AC-5)
 - `/etc/systemd/logind.conf.d/homeserver.conf`: `HandleLidSwitch=ignore`,
   `HandleLidSwitchExternalPower=ignore`, `HandleLidSwitchDocked=ignore`.
 - `systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target`.
-- Kernel arg `consoleblank=60` so the screen turns off.
-- If `/sys/class/power_supply/BAT*/charge_control_end_threshold` exists, set it to 80 (old batteries
-  swell when held at 100% for years).
+- Screen off after 60 s: `consoleblank=60` via `/etc/default/grub.d/90-homeserver.cfg` + `update-grub`
+  for next boots, and written to `/sys/module/kernel/parameters/consoleblank` now.
+- Every `charge_control_end_threshold` under `/sys/class/power_supply` is set to 80 through
+  `/etc/tmpfiles.d/homeserver-battery.conf` (re-applied each boot; sysfs doesn't persist). Old batteries
+  swell when held at 100% for years. Laptops without the file are left alone.
 
 ### Docker (AC-6)
-- Docker apt repo + `docker-ce docker-ce-cli containerd.io docker-compose-plugin`; admin user in `docker` group.
+- Ubuntu's conflicting packages removed (`docker.io`, `docker-compose-v2`, `containerd`, `runc`, ...), then Docker's
+  deb822 repo (`/etc/apt/sources.list.d/docker.sources`, suite = release codename; Docker supports noble and resolute)
+  + `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`; admin user in `docker` group.
 - `/etc/docker/daemon.json`: `log-driver: local` with size limits, so logs don't fill the disk.
 
 ### Firewall (AC-8)
-- `ufw default deny incoming`, `ufw allow from <LAN subnet> to any port 22`.
+- `ufw default deny incoming`, `default allow outgoing`, allow TCP 22 from the LAN subnet
+  (`ansible_default_ipv4.network/prefix`, so it follows DHCP or static). The SSH rule is added before ufw is enabled.
 - **Important gotcha:** ports published by Docker (`ports: "8080:80"`) skip UFW entirely.
   Rule: every stack publishes on `127.0.0.1` only (`"127.0.0.1:8080:80"`). cloudflared runs on the
   host, so it reaches `localhost:8080` and Zero Trust puts the login in front. A stack that must be
   reachable on the LAN sets `lan: true` in `group_vars` and gets an explicit UFW rule.
 
 ### Cloudflare Tunnel (AC-7)
-- Install `cloudflared` from Cloudflare's apt repo; `cloudflared service install $CF_TUNNEL_TOKEN`
-  (remotely-managed tunnel: hostnames and Access policies stay in the Zero Trust dashboard).
+- Install `cloudflared` from Cloudflare's apt repo (`cloudflare-public-v2.gpg`, suite `any`). Own unit
+  `/etc/systemd/system/cloudflared.service` runs `cloudflared --no-autoupdate tunnel run` with
+  `EnvironmentFile=/etc/homeserver/cloudflared.env` (`TUNNEL_TOKEN=`, 0600): unlike `cloudflared service install`,
+  a changed token is picked up on the next apply and the token isn't visible in the unit or `ps`.
+  Remotely-managed tunnel: hostnames and Access policies stay in the Zero Trust dashboard.
+  Empty `CF_TUNNEL_TOKEN` → the role is skipped with a message (AC-23).
 - Runs on the host (not in Docker) so SSH-over-tunnel keeps working even if Docker is broken.
 
 ### Folders (AC-9)

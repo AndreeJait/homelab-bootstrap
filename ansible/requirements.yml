@@ -1,0 +1,5 @@
+# Installed by `homeserver apply` into ansible/collections (gitignored).
+# Ubuntu's ansible-core package ships without these.
+collections:
+  - name: community.general
+    version: ">=9.0.0,<11.0.0"

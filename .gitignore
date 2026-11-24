@@ -3,3 +3,4 @@ build/
 iso.conf
 secrets.env
 __pycache__/
+ansible/collections/

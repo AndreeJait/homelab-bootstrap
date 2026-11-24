@@ -1,7 +1,12 @@
 # Entry point for `homeserver apply`, run on the server itself with the wizard's answers
-# (/etc/homeserver/host.yml) as extra vars. Roles are added by tasks T5–T8.
+# (/etc/homeserver/host.yml) as extra vars.
 - name: Home server
   hosts: localhost
   connection: local
   become: true
-  roles: []
+  roles:
+    - base         # T5: admin user, secrets, packages, timezone, security updates, SSH
+    - power        # T5: lid, sleep, screen blanking, battery limit (AC-5)
+    - firewall     # T6: ufw (AC-8)
+    - docker       # T6: Docker Engine (AC-6)
+    - cloudflared  # T7: Cloudflare Tunnel (AC-7)

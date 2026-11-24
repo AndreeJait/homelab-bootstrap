@@ -1,0 +1,24 @@
+# Docker-published ports skip ufw; stacks bind to 127.0.0.1 instead (design: Firewall).
+- name: Check there is a LAN to allow SSH from
+  ansible.builtin.assert:
+    that: ansible_default_ipv4.network is defined
+    fail_msg: No default route, so the LAN subnet is unknown. Check the network with `homeserver status`.
+
+- name: Allow SSH from the LAN only
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ ansible_default_ipv4.network }}/{{ ansible_default_ipv4.prefix }}"
+    to_port: "22"
+    proto: tcp
+    comment: home-server-os ssh from lan
+
+- name: Allow outgoing traffic
+  community.general.ufw:
+    default: allow
+    direction: outgoing
+
+- name: Deny incoming traffic by default and turn the firewall on
+  community.general.ufw:
+    default: deny
+    direction: incoming
+    state: enabled

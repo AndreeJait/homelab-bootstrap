@@ -1,0 +1,3 @@
+power_console_blank_seconds: 60
+# Old laptop batteries swell when held at 100% for years.
+power_battery_charge_limit: 80

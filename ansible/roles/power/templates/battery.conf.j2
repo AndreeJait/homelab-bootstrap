@@ -1,0 +1,4 @@
+# Managed by home-server-os (power role).
+{% for file in power_battery_limits.files %}
+w {{ file.path }} - - - - {{ power_battery_charge_limit }}
+{% endfor %}

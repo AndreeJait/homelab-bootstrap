@@ -11,9 +11,9 @@ approved: 2026-11-24
 - [ ] T3 `scripts/build-iso.sh` (Docker + xorriso, checksum verify, `--release`, `--yes-wipe`, repo on ISO, refuse secrets) — AC-1, AC-2 — `scripts/` (written; real ISO build needs T4, verified in T9)
 - [ ] T4 `bin/homeserver` + `homeserver-firstboot.service` + SSH profile hook — AC-3, AC-10 — `bin/`, `system/`, `ansible/site.yml` (written; on-device test in T9)
 - [ ] T4b Setup wizard: network (interfaces, DHCP/static recommendation, Wi-Fi), data disk, secrets, `host.yml`, network rollback — AC-4, AC-22 – AC-25 — `bin/setup-wizard`, `tests/` (written; on-device test in T9; Wi-Fi SSID scan not done)
-- [ ] T5 Roles `base`, `network`, `power` — AC-4, AC-5 — `ansible/roles/{base,network,power}/`
-- [ ] T6 Roles `docker`, `firewall` (+ 127.0.0.1 publish rule) — AC-6, AC-8 — `ansible/roles/{docker,firewall}/`
-- [ ] T7 Role `cloudflared` — AC-7 — `ansible/roles/cloudflared/`
+- [ ] T5 Roles `base`, `power` — AC-5 — `ansible/roles/{base,power}/` (written; on-device test in T9). No `network` role: the wizard owns netplan (T4b).
+- [ ] T6 Roles `docker`, `firewall` — AC-6, AC-8 — `ansible/roles/{docker,firewall}/` (written; on-device test in T9). The 127.0.0.1 publish rule is enforced by the stacks in T8.
+- [ ] T7 Role `cloudflared` — AC-7 — `ansible/roles/cloudflared/` (written; on-device test in T9)
 - [ ] T8 Roles `folders`, `stacks` + default stacks incl. Watchtower fork + opt-out labels — AC-9, AC-26 — `ansible/roles/{folders,stacks}/`, `stacks/`
 - [ ] T8b `homeserver db-dump` + timer, DB labels on default stacks, Backrest stack with rendered config + snapshot-start hook — AC-28, AC-29, AC-33 — `bin/`, `stacks/backup/`, `ansible/roles/backup/`
 - [ ] T8c Wizard backup step: destinations (USB, S3-compatible, SFTP, rclone/Google Drive), test upload, restic password screen — AC-30, AC-31 — `bin/setup-wizard`
@@ -60,3 +60,17 @@ approved: 2026-11-24
   profile hook); staged repo contains `bin/`, `system/`, no `__pycache__`.
 - Not verified yet (needs root on a real install, T9): whiptail screens, netplan apply/rollback, disk
   formatting, USB secrets loading, first-boot service on tty1, ansible run.
+
+### 2026-11-24 — T5, T6, T7 (first pass)
+- `ansible-playbook --syntax-check -i localhost, ansible/site.yml` → ok (ansible-core 2.16, same as Ubuntu 24.04;
+  `community.general` from the PyPI `ansible` 9 bundle because galaxy.ansible.com isn't reachable from the test sandbox).
+- `ansible-lint --offline ansible/site.yml ansible/roles` → passed, profile `production`. Fixed on the way:
+  role-prefixed variable names (`power_*`, `docker_*`, `base_*`; cross-role facts are `base_admin_user`, `base_secrets`),
+  and a documented `noqa` for `systemctl try-reload-or-restart ssh` (no module equivalent; sshd is socket-activated).
+- Scratch playbook with sample data: secrets parsing keeps `==` and `&` in values, keeps empty values, skips
+  comments; admin user resolves to the UID 1000 account; token checks are boolean (`| length > 0`), which
+  ansible-core 2.19+ requires.
+- `shellcheck bin/homeserver scripts/build-iso.sh` → clean after adding the collection install + ANSIBLE_CONFIG.
+- Not verified yet (needs root on a real install, T9): apt repos for Docker/Cloudflare on 24.04 and 26.04,
+  ufw enable over SSH, logind restart, grub update, battery tmpfiles, cloudflared connecting with a real token,
+  and a second `homeserver apply` reporting changed=0 (AC-10).

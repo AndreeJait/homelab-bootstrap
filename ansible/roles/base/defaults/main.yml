@@ -1,0 +1,2 @@
+base_timezone: Asia/Jakarta
+base_secrets_file: /etc/homeserver/secrets.env

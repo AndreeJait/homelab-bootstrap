@@ -1,0 +1,52 @@
+- name: Keep running with the lid closed
+  ansible.builtin.copy:
+    dest: /etc/systemd/logind.conf.d/homeserver.conf
+    content: |
+      [Login]
+      HandleLidSwitch=ignore
+      HandleLidSwitchExternalPower=ignore
+      HandleLidSwitchDocked=ignore
+    mode: "0644"
+  notify: Restart logind
+
+- name: Never suspend or hibernate
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    masked: true
+  loop: [sleep.target, suspend.target, hibernate.target, hybrid-sleep.target, suspend-then-hibernate.target]
+
+- name: Turn the screen off after a minute (from next boot)
+  ansible.builtin.copy:
+    dest: /etc/default/grub.d/90-homeserver.cfg
+    content: |
+      GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT consoleblank={{ power_console_blank_seconds }}"
+    mode: "0644"
+  notify: Update grub
+
+- name: Read the current screen blank timeout
+  ansible.builtin.slurp:
+    src: /sys/module/kernel/parameters/consoleblank
+  register: power_console_blank
+
+- name: Turn the screen off after a minute (now)
+  ansible.builtin.shell: echo {{ power_console_blank_seconds }} > /sys/module/kernel/parameters/consoleblank
+  when: (power_console_blank.content | b64decode | trim) != (power_console_blank_seconds | string)
+  changed_when: true
+
+- name: Find batteries that support a charge limit
+  ansible.builtin.find:
+    paths: /sys/class/power_supply
+    file_type: any
+    follow: true
+    recurse: true
+    depth: 2
+    patterns: charge_control_end_threshold
+  register: power_battery_limits
+
+- name: Limit battery charge (applied at every boot)
+  ansible.builtin.template:
+    src: battery.conf.j2
+    dest: /etc/tmpfiles.d/homeserver-battery.conf
+    mode: "0644"
+  when: power_battery_limits.files | length > 0
+  notify: Apply battery limit
