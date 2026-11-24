@@ -169,8 +169,8 @@ Changed when porting:
 - `/etc/systemd/logind.conf.d/homeserver.conf`: `HandleLidSwitch=ignore`,
   `HandleLidSwitchExternalPower=ignore`, `HandleLidSwitchDocked=ignore`.
 - `systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target`.
-- Screen off after 60 s: `consoleblank=60` via `/etc/default/grub.d/90-homeserver.cfg` + `update-grub`
-  for next boots, and written to `/sys/module/kernel/parameters/consoleblank` now.
+- Screen off after 60 s: `consoleblank=60` via `/etc/default/grub.d/90-homeserver.cfg` + `update-grub`,
+  effective from the next boot (`/sys/module/kernel/parameters/consoleblank` is read-only, found on the real server).
 - Every `charge_control_end_threshold` under `/sys/class/power_supply` is set to 80 through
   `/etc/tmpfiles.d/homeserver-battery.conf` (re-applied each boot; sysfs doesn't persist). Old batteries
   swell when held at 100% for years. Laptops without the file are left alone.

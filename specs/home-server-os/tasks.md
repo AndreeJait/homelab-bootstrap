@@ -165,3 +165,6 @@ approved: 2026-11-24
   (copy doesn't create parents; a fresh 24.04 has no such folder). All `dest:` paths checked: `power` now creates
   `/etc/systemd/logind.conf.d` and `/etc/default/grub.d`, `docker` creates `/etc/apt/keyrings` and `/etc/docker`;
   the rest are always present or created earlier. syntax-check ok, ansible-lint `production`.
+- Bug found on the real server: writing `/sys/module/kernel/parameters/consoleblank` fails ("Permission denied",
+  the parameter is read-only). Removed the runtime step; `consoleblank=60` on the kernel command line applies from
+  the next boot (design updated). syntax-check ok, ansible-lint `production`.
