@@ -1,0 +1,308 @@
+---
+feature: home-server-os
+status: approved
+approved: 2026-11-24
+---
+
+# Home Server OS — Design
+
+## Decision: don't build a new OS — make the stock Ubuntu installer reproducible
+
+"An OS based on Ubuntu Server + my setup" can be built three ways:
+
+| Option | How | Verdict |
+| --- | --- | --- |
+| A. Remastered distro (Cubic / live-build) | Unpack the ISO, chroot, bake Docker, configs and images into the squashfs, repack | **Rejected.** Every Ubuntu point release and security fix means rebuilding the image; hardware-specific bits (NIC name, lid, disk) can't be baked in; the result is a 3 GB blob nobody can diff. |
+| B. **Stock ISO + autoinstall + config-as-code (Ansible)** | Add an `autoinstall.yaml` to the stock Ubuntu Server ISO; on first boot it runs an Ansible playbook from this repo | **Chosen.** Ubuntu-supported mechanism (Subiquity autoinstall); the repo *is* the server's definition; the same playbook fixes a running server (AC-10); upgrading Ubuntu = download the new ISO and rebuild. |
+| C. Immutable distro (NixOS, Fedora CoreOS, Ubuntu Core) | Whole system declared in one config | Strong idea, but means leaving Ubuntu and relearning the stack. Keep as a future option. |
+
+Option B feels like "my own OS" — boot USB, walk away, get your server — while staying plain Ubuntu.
+
+## Lifecycle
+
+```
+ Mac: scripts/build-iso.sh --release 26.04 ──► homeserver.iso (stock ISO + autoinstall + repo, no secrets) ──► USB
+                                                                                           │
+ Laptop boots USB ─► Subiquity autoinstall (user, SSH key, disk after confirm) ─► reboot   │
+                                                                                           ▼
+ first boot: `homeserver setup` wizard (network, data disk, secrets) ─► ansible-playbook site.yml (local)
+                                                                                           │
+ later, any time: `sudo homeserver apply`  ─► git pull ─► same playbook (idempotent) ◄─────┘
+```
+
+## Repo layout
+
+```
+home-server-os/
+├── autoinstall/
+│   └── user-data.tmpl        # Subiquity autoinstall; rendered by build-iso.sh
+├── scripts/
+│   └── build-iso.sh          # runs xorriso in a Docker container (works on macOS)
+├── bin/
+│   ├── homeserver            # setup | apply | reset | clean | status | logs
+│   └── setup-wizard          # whiptail screens for `homeserver setup`  (installed to /usr/local/bin)
+├── bootstrap.sh              # adopt an existing Ubuntu laptop (AC-12)
+├── ansible/
+│   ├── site.yml
+│   ├── group_vars/all.yml    # shared defaults: timezone, enabled stacks, reset_folders
+│   │                         # per machine: /etc/homeserver/host.yml (wizard answers)
+│   └── roles/
+│       ├── base/             # packages, timezone, unattended-upgrades, SSH hardening
+│       ├── network/          # netplan
+│       ├── power/            # lid, sleep, backlight, battery threshold
+│       ├── docker/
+│       ├── firewall/         # ufw
+│       ├── cloudflared/
+│       ├── folders/
+│       └── stacks/           # copies stacks/*, docker compose up -d
+├── stacks/
+│   ├── monitoring/compose.yaml
+│   ├── dashboard/compose.yaml
+│   └── ...
+├── secrets.env.example       # real secrets.env is gitignored
+├── legacy/setup_netplan.sh  # old manual script, reference only
+└── specs/home-server-os/     # this spec
+```
+
+## Component design
+
+### Install (AC-1, AC-2)
+- `autoinstall/user-data.tmpl`: identity (hostname, user, hashed password), `ssh.authorized-keys`
+  (public key only, not a secret), `timezone: Asia/Jakarta`, packages `git ansible-core wpasupplicant whiptail`,
+  storage layout `lvm`. `ssh.allow-pw: false`.
+- `interactive-sections: [storage]` by default so the disk is confirmed on screen (AC-2);
+  `build-iso.sh --yes-wipe` drops it for fully hands-off installs.
+- `late-commands` copy the repo from the ISO (`/cdrom/homeserver/`) to `/target/opt/homeserver`
+  (works offline, e.g. Wi-Fi-only laptops) and enable `homeserver-firstboot.service`.
+- `build-iso.sh --release 24.04|26.04`: downloads/verifies that release's stock ISO (SHA256SUMS),
+  adds `autoinstall` to the GRUB kernel line, adds `/nocloud/user-data` and a copy of the repo,
+  repacks with xorriso. Refuses to build if a `secrets.env` would be included.
+- The playbook reads `ansible_distribution_version` and supports both releases; release-specific
+  differences live in `roles/*/vars/<version>.yml`. Runs inside
+  `docker run ubuntu` so it works from the Mac.
+
+### First boot & setup wizard (AC-3, AC-22 – AC-25)
+- `homeserver-firstboot.service` puts `homeserver setup` on tty1 (`Conflicts=getty@tty1`), and
+  `/etc/profile.d/homeserver.sh` starts it on SSH login until setup is done. After the wizard it
+  runs `homeserver apply` and disables itself; on failure it stays enabled and retries next boot.
+- Wizard screens (whiptail, plain-text fallback):
+  1. **Network** — table of interfaces from `ip -j link` + `/sys/class/net/*/wireless`:
+     name, Ethernet/Wi-Fi, MAC, link. Pick one → DHCP or static (Ethernet pre-selected and labelled
+     "recommended"). Wi-Fi: `iw dev <if> scan` list → SSID → hidden passphrase → test connect.
+  2. **Static values** — pre-filled from the current lease (`ip -j addr`, `ip -j route`):
+     prefix and gateway from the lease, DNS `1.1.1.1, 8.8.8.8`, suggested address `<subnet>.200`
+     (outside common router DHCP pools). `arping -D` checks it's free; if taken, suggests the next free one.
+     Note on screen: "or keep DHCP and reserve this MAC on your router".
+  3. **Data disk** — `lsblk -J` minus the OS disk: OS disk (default) or another disk/partition.
+     Existing filesystem → mount by UUID at `/srv/homeserver/data`. Empty disk → format ext4 only after
+     typing the device name (e.g. `sdb`).
+  4. **Secrets** — hidden input per key from `secrets.env.example` (`CF_TUNNEL_TOKEN`, `NOTIFY_URL`, ...),
+     or "load from USB": lists mounted removable media, reads a `secrets.env` there.
+  5. **Summary** → confirm → write `/etc/homeserver/host.yml` + `/etc/homeserver/secrets.env` (0600) → apply.
+- Answers live in `host.yml`, so `apply` and `reset` never ask again unless `homeserver setup [section]`
+  or `reset --reconfigure`.
+- Results go to `/var/log/homeserver/provision.log`; a short summary goes to `/etc/issue.d/` so
+  it shows on the laptop screen.
+
+### Prior art: `legacy/setup_netplan.sh`
+The existing manual script (static IP / DHCP via netplan, lid-close ignore via logind) is the
+source for the `network` and `power` roles. Kept as-is under `legacy/` for reference; not run by provisioning.
+Carried over: static vs DHCP choice, `IP_CIDR`/`GW`/`DNS` inputs (default DNS `1.1.1.1, 8.8.8.8`),
+the three `HandleLidSwitch*=ignore` keys, the status view (becomes `homeserver status`).
+Changed when porting:
+- Hard-coded `enp2s0` → `match: name: "en*"` + `set-name: lan0` (NIC names differ per laptop).
+- Overwrites `50-cloud-init.yaml` → own file `60-homeserver.yaml`, and cloud-init network config
+  disabled (`/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg`) so it can't regenerate/override it.
+- `netplan apply || true` hides failures → fail loudly; when applied over SSH use `netplan try`
+  semantics (auto-revert) so a bad IP can't lock you out.
+- `sed` edits on `/etc/systemd/logind.conf` → drop-in under `logind.conf.d/` (survives package upgrades, idempotent).
+- Lid ignore alone doesn't stop idle/other suspend → also mask sleep targets (AC-5).
+
+### Network (AC-4)
+- netplan file `/etc/netplan/60-homeserver.yaml` rendered from `host.yml`: the chosen interface
+  matched by MAC (`match: macaddress` + `set-name: lan0`), so a renamed NIC still works.
+  `ethernets:` or `wifis:` (with `access-points`; the Wi-Fi passphrase is read from `secrets.env`,
+  file mode 0600) and DHCP or static values.
+- Applied with `netplan try --timeout 120` when the change comes from an SSH session, so a wrong
+  address rolls back by itself (AC-4). Cloud-init network config disabled.
+
+### Power (AC-5)
+- `/etc/systemd/logind.conf.d/homeserver.conf`: `HandleLidSwitch=ignore`,
+  `HandleLidSwitchExternalPower=ignore`, `HandleLidSwitchDocked=ignore`.
+- `systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target`.
+- Kernel arg `consoleblank=60` so the screen turns off.
+- If `/sys/class/power_supply/BAT*/charge_control_end_threshold` exists, set it to 80 (old batteries
+  swell when held at 100% for years).
+
+### Docker (AC-6)
+- Docker apt repo + `docker-ce docker-ce-cli containerd.io docker-compose-plugin`; admin user in `docker` group.
+- `/etc/docker/daemon.json`: `log-driver: local` with size limits, so logs don't fill the disk.
+
+### Firewall (AC-8)
+- `ufw default deny incoming`, `ufw allow from <LAN subnet> to any port 22`.
+- **Important gotcha:** ports published by Docker (`ports: "8080:80"`) skip UFW entirely.
+  Rule: every stack publishes on `127.0.0.1` only (`"127.0.0.1:8080:80"`). cloudflared runs on the
+  host, so it reaches `localhost:8080` and Zero Trust puts the login in front. A stack that must be
+  reachable on the LAN sets `lan: true` in `group_vars` and gets an explicit UFW rule.
+
+### Cloudflare Tunnel (AC-7)
+- Install `cloudflared` from Cloudflare's apt repo; `cloudflared service install $CF_TUNNEL_TOKEN`
+  (remotely-managed tunnel: hostnames and Access policies stay in the Zero Trust dashboard).
+- Runs on the host (not in Docker) so SSH-over-tunnel keeps working even if Docker is broken.
+
+### Folders (AC-9)
+```
+/srv/homeserver/
+├── stacks/<name>/        # compose files (managed by Ansible, don't hand-edit)
+├── data/<name>/          # persistent volumes (bind mounts)
+└── backups/              # local restic repo / staging
+```
+Exact list confirmed by Q5.
+
+### Default app stacks (AC-9) — recommended
+
+| Stack | App | Why |
+| --- | --- | --- |
+| monitoring | **Beszel** | Light CPU/RAM/disk/temp + per-container history; a few MB of RAM. Netdata is the heavier alternative. |
+| monitoring | **Uptime Kuma** | Checks your sites/tunnel hostnames, notifies Telegram/Discord when down. |
+| logs | **Dozzle** | Live container logs in the browser, no database. |
+| dashboard | **Homepage** | One start page with links + live widgets for everything above. |
+| manage | **Dockge** | Edit/restart compose stacks from a web UI (lighter than Portainer, keeps plain compose files). |
+| updates | **Watchtower (maintained fork `nickfedor/watchtower`)** | Auto-updates containers nightly (AC-26): `WATCHTOWER_SCHEDULE` at 03:00 Asia/Jakarta, `WATCHTOWER_CLEANUP=true`, notifications to `NOTIFY_URL` (shoutrrr: Telegram/Discord/...). Containers opt out with label `com.centurylinklabs.watchtower.enable=false`; database containers in the default stacks carry it. The original containrrr/watchtower was archived in Dec 2025 and doesn't work with Docker Engine 29+. |
+| backup | **Backrest** | Web UI for restic; nightly encrypted backups to the destinations chosen in setup (see Backups). |
+
+All bound to `127.0.0.1` and published through the tunnel behind Zero Trust Access.
+
+### Re-apply (AC-10)
+`homeserver apply` = `git -C /opt/homeserver pull --ff-only && ansible-playbook -c local -i localhost, site.yml`.
+Each role uses Ansible modules (not shell) so a second run reports `changed=0`.
+`homeserver status` shows service health, tunnel status and running stacks.
+
+### Adopt & reset an existing laptop (AC-12 – AC-17)
+
+Two commands, so an already-running laptop never needs the USB:
+
+```
+curl -fsSL <repo>/bootstrap.sh | sudo bash   # adopt: git + ansible + repo + homeserver CLI
+sudo homeserver reset                        # plan → type hostname → backup? → wipe → apply
+```
+
+**What "fresh" means** — the reference is what Ubuntu itself installed:
+- Packages: `/var/log/installer/` holds the package state from install time (`initial-status.gz`;
+  to verify on 24.04 and 26.04). Packages installed since then that the repo doesn't declare are purged.
+  Fallback if that file is missing: `apt-mark showmanual` minus the `ubuntu-server` metapackage's dependencies.
+- Config: files the playbook manages are removed (netplan `60-homeserver.yaml`, logind drop-in,
+  UFW rules → `ufw --force reset`, `/etc/docker`, `/etc/cloudflared`, cron/systemd units we installed).
+  Changed files that belong to packages are restored from the package
+  (`dpkg --verify` finds them, `apt-get install --reinstall -o Dpkg::Options::=--force-confask,confnew`).
+- Docker: all containers, images, volumes, networks removed, then Docker purged with `/var/lib/docker`.
+- cloudflared: service uninstalled, `/etc/cloudflared` removed (the tunnel itself stays in the
+  Cloudflare dashboard, so the token from secrets works again).
+- Folders: whatever the folder picker chose (AC-18); `/opt/homeserver` is always re-cloned fresh.
+- Users (AC-27): every user with UID ≥ 1000 except the admin and `nobody` — processes killed
+  (`loginctl terminate-user`, `pkill -u`), crontab removed, `userdel -r`. Listed in the plan with home size.
+
+**Folder picker (AC-18 – AC-21)**
+
+Candidates = `reset_folders` from `group_vars` + every top-level dir under `/srv`, `/opt`, `/data`, `/mnt`
++ non-hidden dirs in the admin's home folder + any `--keep/--clean/--remove` path. Each row shows size (`du -sh`)
+and owner. UI is `whiptail` (in Ubuntu Server by default) with a plain-text prompt fallback:
+
+```
+ Folder                         Size   Action
+ /srv/homeserver/data/uptime    120M   [clean ]
+ /srv/homeserver/data/beszel     40M   [clean ]
+ /srv/homeserver/backups        8.2G   [keep  ]
+ /home/andree/projects          2.1G   [keep  ]
+ /mnt/external (mount)          1.1T   [keep  ]   remove → acts as clean
+ + add path...
+```
+
+```yaml
+# group_vars/all.yml
+reset_folders:            # defaults are only remove or clean (decision Q8)
+  - { path: /srv/homeserver/data,    default: clean }    # mount point if on a data disk → clean
+  - { path: /srv/homeserver/stacks,  default: remove }   # re-created by apply
+  - { path: /srv/homeserver/backups, default: clean }
+  - { path: /opt,                    default: clean }    # except /opt/homeserver (re-cloned)
+  - { path: "~admin/*",              default: clean }    # non-hidden dirs; ~/.ssh protected
+```
+
+- **clean** = `find PATH -mindepth 1 -delete` (keeps the dir, owner and mode). **remove** = `rm -rf PATH`.
+- Paths are resolved with `realpath` before checking the protected list (AC-20).
+- Order: stop stacks → back up (if chosen) → folder actions → rest of the reset.
+- `homeserver clean` = picker + plan + hostname prompt + folder actions only (AC-19), then restarts the
+  stacks it stopped.
+
+**Kept on purpose (AC-16):** admin user + `~/.ssh`, `openssh-server`, hostname,
+`/etc/homeserver/` (`host.yml` + `secrets.env`, needed to re-setup), the network config while wiping
+(re-rendered from `host.yml` at the end), the reset/provision logs.
+
+**Flow**
+1. Compute the plan (pure read), print it grouped by category, write it to `reset-plan.txt`.
+2. Prompt: `Type the hostname "<name>" to wipe and re-setup:`; anything else aborts with no change.
+3. Folder picker (AC-18), then offer backup (AC-17) → `tar` to the given path; reset refuses to back up to the disk being wiped.
+4. Re-exec itself with `systemd-run --unit=homeserver-reset --collect` so it survives the SSH
+   session and the tunnel going down (AC-16); the caller can follow with `homeserver logs reset`.
+5. Wipe in order: stacks → Docker → cloudflared → firewall → managed config → extra packages
+   (`apt-get purge` + `autoremove`) → folders. Each step is idempotent, so an interrupted reset is re-run.
+6. `git clone` fresh repo, `homeserver apply`, then print the same pass/fail summary as first boot.
+
+**Why not snapshot/rollback instead?** A Btrfs/LVM snapshot of the fresh install would make reset
+instant, but only works for laptops installed from the ISO with that layout; the current laptop
+wasn't. Possible v2 for ISO-installed machines: take an LVM snapshot right after first boot.
+
+### Backups (AC-28 – AC-33)
+
+```
+01:30  homeserver-db-dump.timer (host)  ─► docker exec <db> pg_dump / mysqldump / sqlite3 .backup
+                                           └► /srv/homeserver/backups/db/<container>.<ext>
+02:00  Backrest plan "nightly"          ─► hook CONDITION_SNAPSHOT_START: check dumps < 1h old (else abort)
+                                           └► restic backup → every destination (encrypted)
+03:00  Watchtower                       ─► updates containers after a fresh backup
+```
+
+- **Dumps run on the host, not in Backrest**, so Backrest needs no Docker socket (socket access = root).
+  Backrest mounts data and dumps read-only.
+- Default stacks label their DBs: Uptime Kuma and Beszel use SQLite → `homeserver.backup.db=sqlite`
+  + `homeserver.backup.db.path=<file>`. Postgres/MySQL labels read user/db from the container's env.
+- **Destinations** (wizard step "Backup", or `homeserver setup backup`), saved in `host.yml`, credentials in `secrets.env`:
+
+  | Type | restic repo | Asks for |
+  | --- | --- | --- |
+  | USB / local disk | `/mnt/backup/restic` (mounted by UUID) | which disk |
+  | S3-compatible (S3, R2, B2, Wasabi, MinIO) | `s3:<endpoint>/<bucket>/homeserver` | endpoint, bucket, access key, secret |
+  | SFTP | `sftp:user@host:/path` | host, user, SSH key |
+  | rclone (Google Drive, OneDrive, Dropbox, ...) | `rclone:<remote>:homeserver-backup` | provider, then token (below) |
+
+- **Google Drive / OneDrive login on a headless server:** the wizard prints
+  `rclone authorize "drive"`; you run it on the Mac (browser opens, log in), paste the token back.
+  Written to `/etc/homeserver/rclone.conf` (0600), mounted read-only into Backrest.
+- Each destination: `restic init` (or reuse an existing repo), test backup of a small file, read it back,
+  then saved. Backrest's `config.json` is rendered by Ansible from `host.yml`, so a reset or new laptop
+  gets the same plans without clicking in the UI.
+- **Restic password:** one per server, generated with 32 random characters (or typed), in `secrets.env`.
+  Shown once with a warning to save it in a password manager; restore is impossible without it.
+- **Restore** (`homeserver restore`): choose destination → snapshot → folders; stops affected stacks,
+  restores files, re-imports dumps (`psql`, `mysql`, copy SQLite file), starts stacks.
+- Retention via Backrest plan: `--keep-daily 7 --keep-weekly 4 --keep-monthly 6`, prune Sundays.
+- Default selection in the wizard (decision Q11): **USB disk + Google Drive**. Skipping either is allowed;
+  skipping both shows a warning that the server has no off-machine backup.
+- Google Drive remote created with `scope = drive.file` (rclone can only see files it created, not the
+  rest of your Drive) and `root_folder_id` of a `homeserver-backup` folder.
+
+### Secrets (AC-11, AC-23)
+- Entered in the wizard at first boot (typed/pasted, or `secrets.env` loaded from a USB stick).
+  Stored only in `/etc/homeserver/secrets.env` (0600 root); Ansible reads it with `no_log: true`.
+- The ISO and repo hold no secrets, so the ISO can be shared or kept on any USB.
+- `secrets.env.example` in git lists the keys with comments; `.githooks/pre-commit` blocks `secrets.env`
+  and strings like `eyJhIjoi` (tunnel token prefix).
+- Later: SOPS + age, if you want encrypted secrets in git.
+
+## Risks
+
+- Autoinstall wipes disks → mitigated by AC-2 default confirmation.
+- Auto-updates can break an app → databases opted out; previous image kept until next prune; notify on every update.
+- Wi-Fi server drops off the network more often than Ethernet → wizard recommends Ethernet.
+- Laptop NIC/driver quirks → netplan `match`, and Ubuntu 26.04 installs OEM/HWE kernels by default.
+- Data lost on reinstall if it lives on the OS disk → backups stack + Q5.
