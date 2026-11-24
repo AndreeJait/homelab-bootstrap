@@ -15,9 +15,9 @@ approved: 2026-11-24
 - [x] T6 Roles `docker`, `firewall` — AC-6, AC-8 — `ansible/roles/{docker,firewall}/` (on-device test in T9). The 127.0.0.1 publish rule is enforced by the stacks in T8.
 - [x] T7 Role `cloudflared` — AC-7 — `ansible/roles/cloudflared/` (on-device test in T9)
 - [x] T8 Roles `folders`, `stacks` + default stacks incl. Watchtower fork + opt-out labels — AC-9, AC-26 — `ansible/roles/{folders,stacks}/`, `stacks/`, `tests/test_stacks.py` (on-device test in T9)
-- [ ] T8b `homeserver db-dump` + timer, DB labels on default stacks, Backrest stack with rendered config + snapshot-start hook — AC-28, AC-29, AC-33 — `bin/`, `stacks/backup/`, `ansible/roles/backup/`
-- [ ] T8c Wizard backup step: destinations (USB, S3-compatible, SFTP, rclone/Google Drive), test upload, restic password screen — AC-30, AC-31 — `bin/setup-wizard`
-- [ ] T8d `homeserver restore` — AC-32 — `bin/homeserver`
+- [x] T8b `homeserver backup`/`db-dump`/`backup-info` + nightly timer, DB labels on default stacks, `backup` role, Backrest UI stack — AC-28, AC-29, AC-33 — `bin/homeserver`, `system/homeserver-backup.*`, `stacks/backup/`, `ansible/roles/backup/` (on-device test in T9; failure notification not done)
+- [x] T8c Wizard backup step: destinations (USB, S3-compatible, SFTP, Google Drive with own OAuth client), restic password screen; reachability checked by `backup init` during apply — AC-30, AC-31 — `bin/setup-wizard`, `ansible/roles/backup/handlers/` (on-device test in T9)
+- [x] T8d `homeserver restore` — AC-32 — `bin/homeserver` (on-device test in T9 and T10)
 - [ ] T9 Test in a VM (QEMU/UTM) for both 24.04 and 26.04 — the on-device check for T2–T8d: build ISO, install offline, wizard (DHCP + static + wrong IP rollback), check every AC; run `homeserver apply` twice → `changed=0`; back up to MinIO (local S3) + a folder, wipe VM, restore, check app data and DBs — all ACs
 - [ ] T10 Test on the real laptop: lid closed 30 min, reboot, tunnel back; real backup to USB disk + Google Drive and restore of one app — AC-4, AC-5, AC-7, AC-30, AC-32
 
@@ -88,3 +88,25 @@ approved: 2026-11-24
   and token are both set; `notify.env` has `WATCHTOWER_NOTIFICATION_URL` only when `NOTIFY_URL` is set (`&` kept).
 - Not verified yet (needs Docker, T9): `docker compose config`/`up` for each stack, images pulling on amd64,
   Homepage seeing containers, Watchtower schedule and notification, data-disk mount.
+
+### 2026-11-24 — T8b, T8c, T8d
+- Design change agreed with the user: restic on the host (systemd timer) runs the backups; Backrest is the UI only.
+  Reason: Backrest's `config.json` format is undocumented (pkg.go.dev shows field names, not version/clock/guid)
+  and Backrest rewrites it. Checked upstream: Backrest hook `onError` values; rclone's shared Google Drive client
+  ID is retired in 2026 (own OAuth client needed; Testing-mode logins expire after a week).
+- `rclone_authorize_blob` checked against rclone's own example: `{"scope":"drive.readonly"}` encodes to
+  `eyJzY29wZSI6ImRyaXZlLnJlYWRvbmx5In0` (compact JSON, standard base64, no padding).
+- `python3 -B -m unittest discover -s tests` → 30 tests OK. New: authorize blob, token parsing (JSON, base64,
+  wrapped, rejects bad), rclone.conf, backup step flows (Google Drive with a wrong then right paste, password
+  generated and confirmed after a wrong try, existing password not re-asked, nothing off-site → must confirm),
+  SQLite labels point at a mounted folder.
+- `shellcheck bin/homeserver` → clean (SC2016 disabled per function with reason: `$VAR`s expand in the DB container).
+- `ansible-playbook --syntax-check` → ok; `ansible-lint --offline` → passed, `production` (repo creation moved to a handler).
+- Template render: env files for local, rclone, s3 (secret with `/` and `+` kept), sftp; stale-destination cleanup
+  removes only the deleted one.
+- End-to-end with real restic 0.18.1 (arm64) in a scratch folder, fake `docker`, Python stand-in for `sqlite3 .backup`:
+  `backup init` creates the USB repo, reports the broken one and exits 1, second init is a no-op; `run_backup`
+  dumps the SQLite app, succeeds on USB, fails on the broken destination, exits 1 with `failed: broken`, writes
+  `backup-usb.ok`; the snapshot contains the dump; `backup-info` prints URI + password; second run ok with
+  2 snapshots kept. `restore_dumps` replaced a changed live DB with the dump and removed stale `-wal`/`-shm`.
+  Full `restic restore --target /` needs root (lchown) → verified in T9.

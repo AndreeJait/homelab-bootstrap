@@ -1,0 +1,84 @@
+# `backup` comes from the wizard's answers (AC-30); the backup itself is `homeserver backup`.
+- name: Install backup tools
+  ansible.builtin.apt:
+    name: [restic, rclone, sqlite3]
+
+- name: Read the backup destinations
+  ansible.builtin.set_fact:
+    backup_destinations: "{{ (backup | default({})).destinations | default([]) }}"
+
+- name: Check there is a backup password
+  ansible.builtin.assert:
+    that: backup_destinations | length == 0 or base_secrets.RESTIC_PASSWORD | default('') | length > 0
+    fail_msg: Backups are configured but RESTIC_PASSWORD is empty. Run `sudo homeserver setup backup`.
+
+- name: Create folders for backup settings and dumps
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/homeserver/restic, mode: "0700" }
+    - { path: /etc/homeserver/rclone, mode: "0700" }
+    - { path: /srv/homeserver/backups/db, mode: "0750" }
+
+- name: Store the backup password
+  ansible.builtin.copy:
+    dest: /etc/homeserver/restic/password
+    content: "{{ base_secrets.RESTIC_PASSWORD }}"
+    mode: "0600"
+  when: backup_destinations | length > 0
+  no_log: true
+
+# Mounted on first access and unmounted when idle, so an unplugged disk only fails that destination.
+- name: Add the USB backup disk to fstab
+  ansible.posix.mount:
+    path: /mnt/backup
+    src: "UUID={{ item.uuid }}"
+    fstype: "{{ item.fstype }}"
+    opts: nofail,noauto,x-systemd.automount,x-systemd.device-timeout=10s,x-systemd.idle-timeout=10min
+    state: present
+  loop: "{{ backup_destinations | selectattr('type', 'equalto', 'local') }}"
+
+- name: Mount the USB backup disk on first use
+  ansible.builtin.systemd:
+    name: mnt-backup.automount
+    state: started
+    daemon_reload: true
+  when: backup_destinations | selectattr('type', 'equalto', 'local') | list | length > 0
+
+- name: Write each destination's restic settings
+  ansible.builtin.template:
+    src: destination.env.j2
+    dest: /etc/homeserver/restic/{{ item.name }}.env
+    mode: "0600"
+  loop: "{{ backup_destinations }}"
+  no_log: true
+  notify: Create repositories for new destinations
+
+- name: Find settings of removed destinations
+  ansible.builtin.find:
+    paths: /etc/homeserver/restic
+    patterns: "*.env"
+  register: backup_env_files
+
+- name: Remove settings of removed destinations
+  ansible.builtin.file:
+    path: /etc/homeserver/restic/{{ item }}
+    state: absent
+  loop: "{{ backup_env_files.files | map(attribute='path') | map('basename')
+            | difference(backup_destinations | map(attribute='name') | product(['.env']) | map('join')) }}"
+
+- name: Install the nightly backup units
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../system/{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: "0644"
+  loop: [homeserver-backup.service, homeserver-backup.timer]
+
+- name: Run the backup every night when there is somewhere to back up to
+  ansible.builtin.systemd:
+    name: homeserver-backup.timer
+    enabled: "{{ backup_destinations | length > 0 }}"
+    state: "{{ 'started' if backup_destinations | length > 0 else 'stopped' }}"
+    daemon_reload: true

@@ -8,15 +8,25 @@ LOG_DIR=/var/log/homeserver
 SETUP_DONE=$ETC/.setup-done
 WIZARD=$HOMESERVER_DIR/bin/setup-wizard
 export ANSIBLE_CONFIG=$HOMESERVER_DIR/ansible/ansible.cfg
+RESTIC_ETC=$ETC/restic            # one <destination>.env per backup destination, written by Ansible
+DUMP_DIR=/srv/homeserver/backups/db
+STATE_DIR=/var/lib/homeserver
+BACKUP_PATHS=(/srv/homeserver/data /srv/homeserver/user-stacks "$DUMP_DIR" "$ETC/host.yml")
+KEEP=(--keep-daily 7 --keep-weekly 4 --keep-monthly 6)
 
 usage() {
   cat <<'USAGE'
 Usage: homeserver <command>
 
-  setup [network|data|secrets]  answer the setup questions (all, or one section), then apply
+  setup [network|data|secrets|backup]
+                                answer the setup questions (all, or one section), then apply
   apply                         update this repo and apply the configuration (safe to repeat)
-  status                        network, services and the last apply result
-  logs [provision|setup]        show a log (default: provision)
+  status                        network, services, last apply and last backup
+  backup                        dump databases and back up to every destination now
+  backup-info                   repository URIs and password, for connecting Backrest's UI
+  db-dump                       only dump the labelled databases to /srv/homeserver/backups/db
+  restore [destination]         restore app data and databases from a backup
+  logs [provision|setup|backup] show a log (default: provision)
   confirm-network               keep new network settings (otherwise they roll back after 3 minutes)
 USAGE
 }
@@ -107,6 +117,230 @@ cmd_apply() {
   do_apply
 }
 
+# ---------- backups (spec AC-28 – AC-33) ----------
+
+# Runs restic with one destination's settings, in a subshell so they don't leak into the next one.
+restic_for() {
+  local env=$1
+  shift
+  (
+    set -a
+    # shellcheck source=/dev/null
+    . "$env"
+    set +a
+    local extra=()
+    [[ -n ${SFTP_ARGS:-} ]] && extra=(-o "sftp.args=$SFTP_ARGS")
+    exec restic "${extra[@]}" "$@"
+  )
+}
+
+destinations() {
+  compgen -G "$RESTIC_ETC/*.env" || true
+}
+
+label_of() {
+  docker inspect -f "{{ index .Config.Labels \"$2\" }}" "$1"
+}
+
+# Writes a command's output to a file only if the whole command succeeds.
+dump_to() {
+  local out=$1
+  shift
+  "$@" | gzip > "$out.tmp" && mv "$out.tmp" "$out"
+}
+
+# SQLite's online backup is safe while the app keeps writing.
+dump_sqlite() {
+  local name=$1 dir db
+  dir=$(label_of "$name" homeserver.backup.db.dir)
+  [[ -d $dir ]] || { echo "$name: homeserver.backup.db.dir '$dir' is not a folder"; return 1; }
+  mkdir -p "$DUMP_DIR/$name"
+  for db in "$dir"/*.db; do
+    [[ -e $db ]] || continue
+    sqlite3 "$db" ".backup '$DUMP_DIR/$name/$(basename "$db").tmp'" &&
+      mv "$DUMP_DIR/$name/$(basename "$db").tmp" "$DUMP_DIR/$name/$(basename "$db")" || return 1
+  done
+}
+
+# Dumps every running container labelled homeserver.backup.db=sqlite|postgres|mysql.
+# shellcheck disable=SC2016  # $VARs in single quotes are expanded by the database container's shell.
+db_dump() {
+  local failed=0 name kind
+  mkdir -p "$DUMP_DIR"
+  while read -r name; do
+    [[ -n $name ]] || continue
+    kind=$(label_of "$name" homeserver.backup.db)
+    if case $kind in
+      sqlite) dump_sqlite "$name" ;;
+      postgres) dump_to "$DUMP_DIR/$name.sql.gz" docker exec "$name" sh -c 'pg_dumpall -U "${POSTGRES_USER:-postgres}"' ;;
+      mysql) dump_to "$DUMP_DIR/$name.sql.gz" docker exec "$name" sh -c \
+        'exec "$(command -v mariadb-dump || command -v mysqldump)" --all-databases --single-transaction -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"' ;;
+      *) echo "$name: unknown homeserver.backup.db=$kind"; false ;;
+    esac; then
+      echo "dumped $name ($kind)"
+    else
+      echo "FAILED to dump $name"
+      failed=1
+    fi
+  done < <(docker ps --filter label=homeserver.backup.db --format '{{.Names}}')
+  return $failed
+}
+
+cmd_db_dump() {
+  need_root db-dump
+  db_dump
+}
+
+# Creates a destination's repository if it doesn't exist yet. Called by Ansible when a destination is added.
+cmd_backup_init() {
+  need_root backup init
+  local env failed=0
+  for env in $(destinations); do
+    if restic_for "$env" cat config >/dev/null 2>&1; then
+      echo "$(basename "$env" .env): repository ready"
+    elif restic_for "$env" init; then
+      echo "$(basename "$env" .env): CREATED repository"
+    else
+      echo "$(basename "$env" .env): FAILED to reach or create the repository"
+      failed=1
+    fi
+  done
+  return $failed
+}
+
+run_backup() {
+  local env name failed=() prune=()
+  [[ $(date +%u) == 7 ]] && prune=(--prune)
+  if [[ -z $(destinations) ]]; then
+    echo "No backup destinations configured: sudo homeserver setup backup"
+    return 1
+  fi
+  db_dump || failed+=(db-dump)
+  mkdir -p "$STATE_DIR"
+  for env in $(destinations); do
+    name=$(basename "$env" .env)
+    echo "--- $name"
+    # One destination failing (USB unplugged, no internet) must not stop the others.
+    if restic_for "$env" backup --tag nightly --exclude-caches "${BACKUP_PATHS[@]}" &&
+       restic_for "$env" forget --tag nightly "${KEEP[@]}" "${prune[@]}"; then
+      date -Is > "$STATE_DIR/backup-$name.ok"
+    else
+      failed+=("$name")
+    fi
+  done
+  if [[ ${#failed[@]} -gt 0 ]]; then
+    echo "=== backup result failed: ${failed[*]}"
+    return 1
+  fi
+  echo "=== backup result ok"
+}
+
+# What Backrest's "Add repo" form needs. Prints the password: run it only on a screen you trust.
+cmd_backup_info() {
+  need_root backup-info
+  local env
+  [[ -n $(destinations) ]] || die "no backup destinations configured: sudo homeserver setup backup"
+  echo "Backup password (same for every destination): $(cat "$RESTIC_ETC/password")"
+  for env in $(destinations); do
+    echo
+    echo "[$(basename "$env" .env)]"
+    grep -vE '^(#|RESTIC_PASSWORD_FILE=|SFTP_ARGS=)' "$env" | sed "s/^RESTIC_REPOSITORY=/URI=/; s/'//g"
+  done
+}
+
+cmd_backup() {
+  if [[ ${1:-} == init ]]; then
+    cmd_backup_init
+    return
+  fi
+  need_root backup
+  # Own lock: a backup may run while `homeserver apply` does.
+  exec 8>/run/homeserver-backup.lock
+  flock -n 8 || die "a backup is already running."
+  mkdir -p "$LOG_DIR"
+  { echo "=== backup $(date -Is)"; run_backup; } 2>&1 | tee -a "$LOG_DIR/backup.log"
+}
+
+compose_dirs() {
+  local file
+  for file in /srv/homeserver/stacks/*/compose.yaml /srv/homeserver/user-stacks/*/compose.yaml; do
+    [[ -e $file ]] && dirname "$file"
+  done
+}
+
+wait_until() {
+  local tries=30
+  until "$@" >/dev/null 2>&1; do
+    ((--tries > 0)) || return 1
+    sleep 2
+  done
+}
+
+# Puts database dumps back after the files are restored (the dumps are consistent, live files may not be).
+# shellcheck disable=SC2016  # $VARs in single quotes are expanded by the database container's shell.
+restore_dumps() {
+  local path name db dir
+  for path in "$DUMP_DIR"/*/; do
+    [[ -d $path ]] || continue
+    name=$(basename "$path")
+    dir=$(label_of "$name" homeserver.backup.db.dir 2>/dev/null) || { echo "skip $name: no such container"; continue; }
+    for db in "$path"*.db; do
+      [[ -e $db ]] && cp "$db" "$dir/$(basename "$db")" && rm -f "$dir/$(basename "$db")"-{wal,shm}
+    done
+    echo "restored $name (sqlite)"
+  done
+  for path in "$DUMP_DIR"/*.sql.gz; do
+    [[ -e $path ]] || continue
+    name=$(basename "$path" .sql.gz)
+    docker start "$name" >/dev/null || { echo "skip $name: no such container"; continue; }
+    if case $(label_of "$name" homeserver.backup.db) in
+      postgres)
+        wait_until docker exec "$name" sh -c 'pg_isready -U "${POSTGRES_USER:-postgres}"' &&
+          gunzip -c "$path" | docker exec -i "$name" sh -c 'psql -q -U "${POSTGRES_USER:-postgres}" -d postgres' ;;
+      mysql)
+        wait_until docker exec "$name" sh -c '"$(command -v mariadb-admin || command -v mysqladmin)" ping -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"' &&
+          gunzip -c "$path" | docker exec -i "$name" sh -c '"$(command -v mariadb || command -v mysql)" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"' ;;
+    esac; then
+      echo "restored $name"
+    else
+      echo "FAILED to restore $name: check it by hand"
+    fi
+  done
+}
+
+cmd_restore() {
+  need_root restore
+  take_lock
+  local names=() name env snapshot dir
+  for env in $(destinations); do names+=("$(basename "$env" .env)"); done
+  [[ ${#names[@]} -gt 0 ]] || die "no backup destinations configured: sudo homeserver setup backup"
+  name=${1:-}
+  if [[ -z $name ]]; then
+    echo "Destinations: ${names[*]}"
+    read -rp "Restore from [${names[0]}]: " name
+    name=${name:-${names[0]}}
+  fi
+  env=$RESTIC_ETC/$name.env
+  [[ -f $env ]] || die "no destination called $name"
+  restic_for "$env" snapshots --tag nightly || die "could not list snapshots on $name"
+  read -rp "Snapshot ID to restore [latest]: " snapshot
+  snapshot=${snapshot:-latest}
+  echo
+  echo "This stops every app, replaces /srv/homeserver/data, user-stacks and the database dumps with"
+  echo "snapshot $snapshot from $name, puts the databases back and starts the apps again."
+  local confirm
+  read -rp "Type the hostname \"$(hostname)\" to continue: " confirm
+  [[ $confirm == "$(hostname)" ]] || die "cancelled; nothing changed."
+
+  for dir in $(compose_dirs); do docker compose --project-directory "$dir" stop; done
+  restic_for "$env" restore "$snapshot" --target / \
+    --include /srv/homeserver/data --include /srv/homeserver/user-stacks --include "$DUMP_DIR" ||
+    die "restore failed; apps are stopped. Fix the problem and run restore again."
+  restore_dumps
+  for dir in $(compose_dirs); do docker compose --project-directory "$dir" up -d; done
+  echo "Restore finished. Check your apps, then run: sudo homeserver status"
+}
+
 cmd_status() {
   echo "Host:     $(hostname)"
   if [[ -f $SETUP_DONE ]]; then
@@ -129,11 +363,18 @@ cmd_status() {
   if [[ -r $LOG_DIR/provision.log ]]; then
     echo "Last apply: $(grep -E '^=== (apply|result)' "$LOG_DIR/provision.log" | tail -n 2 | sed 's/^=== //' | paste -sd ' ')"
   fi
+  if [[ -r $LOG_DIR/backup.log ]]; then
+    echo "Last backup: $(grep -E '^=== (backup|backup result)' "$LOG_DIR/backup.log" | tail -n 2 | sed 's/^=== //' | paste -sd ' ')"
+  fi
+  local ok
+  for ok in "$STATE_DIR"/backup-*.ok; do
+    [[ -e $ok ]] && echo "  $(basename "$ok" .ok | sed 's/^backup-//'): last success $(cat "$ok")"
+  done
 }
 
 cmd_logs() {
   local name=${1:-provision}
-  [[ $name == provision || $name == setup ]] || die "logs: choose provision or setup"
+  [[ $name == provision || $name == setup || $name == backup ]] || die "logs: choose provision, setup or backup"
   [[ -r $LOG_DIR/$name.log ]] || die "no $name log yet (or run with sudo)"
   tail -n 200 "$LOG_DIR/$name.log"
 }
@@ -147,6 +388,10 @@ main() {
     apply) cmd_apply ;;
     status) cmd_status ;;
     logs) cmd_logs "$@" ;;
+    backup) cmd_backup "$@" ;;
+    backup-info) cmd_backup_info ;;
+    db-dump) cmd_db_dump ;;
+    restore) cmd_restore "$@" ;;
     confirm-network) need_root confirm-network; python3 "$WIZARD" --confirm-network ;;
     revert-network) need_root revert-network; python3 "$WIZARD" --revert-network ;;
     -h|--help|help) usage ;;
@@ -154,4 +399,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

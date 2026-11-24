@@ -1,0 +1,5 @@
+# Also the reachability test for a new or changed destination (AC-30): it fails during apply, not at 02:00.
+- name: Create repositories for new destinations
+  ansible.builtin.command: "{{ playbook_dir }}/../bin/homeserver backup init"
+  register: backup_init
+  changed_when: "'CREATED repository' in backup_init.stdout"

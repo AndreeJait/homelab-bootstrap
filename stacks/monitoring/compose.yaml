@@ -12,6 +12,10 @@ services:
       - ${HOMESERVER_DATA}/beszel-socket:/beszel_socket
     environment:
       TZ: ${TZ}
+    labels:
+      # Nightly backup dumps every *.db in this folder with SQLite's online backup (AC-29).
+      homeserver.backup.db: sqlite
+      homeserver.backup.db.dir: ${HOMESERVER_DATA}/beszel
 
   uptime-kuma:
     image: louislam/uptime-kuma:2
@@ -23,3 +27,6 @@ services:
       - ${HOMESERVER_DATA}/uptime-kuma:/app/data
     environment:
       TZ: ${TZ}
+    labels:
+      homeserver.backup.db: sqlite
+      homeserver.backup.db.dir: ${HOMESERVER_DATA}/uptime-kuma

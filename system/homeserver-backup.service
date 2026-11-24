@@ -1,0 +1,11 @@
+# Nightly backup: dump labelled databases, then restic to every destination (spec AC-28, AC-29).
+[Unit]
+Description=Home server backup
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homeserver backup
+Nice=10
+IOSchedulingClass=idle

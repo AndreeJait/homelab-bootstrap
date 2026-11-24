@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Setup wizard behind `homeserver setup`: network, data disk and secrets.
+"""Setup wizard behind `homeserver setup`: network, data disk, secrets and backups.
 
-Spec: specs/home-server-os, AC-3 and AC-22 – AC-25. Answers go to /etc/homeserver/host.yml,
+Spec: specs/home-server-os, AC-3, AC-22 – AC-25 and AC-30 – AC-31. Answers go to /etc/homeserver/host.yml,
 secrets to /etc/homeserver/secrets.env (0600). The wizard owns the netplan file: it writes it,
 applies it, and rolls it back after 3 minutes unless the change is confirmed (AC-4).
 """
 import argparse
+import base64
 import getpass
 import ipaddress
 import json
 import os
 import re
+import secrets as random_secrets
 import shutil
 import subprocess
 import sys
@@ -30,6 +32,8 @@ NETPLAN_PREVIOUS = ETC / "netplan-previous"
 CLOUD_INIT_NETWORK_OFF = Path("/etc/cloud/cloud.cfg.d/99-homeserver-disable-network.cfg")
 SETUP_LOG = Path("/var/log/homeserver/setup.log")
 SECRETS_EXAMPLE = Path(__file__).resolve().parent.parent / "secrets.env.example"
+RCLONE_CONF = ETC / "rclone" / "rclone.conf"
+ROOT_SSH_KEY = Path("/root/.ssh/id_ed25519")
 
 REVERT_UNIT = "homeserver-network-revert"
 REVERT_AFTER_SECONDS = 180
@@ -38,7 +42,8 @@ SKIP_INTERFACE_PREFIXES = ("docker", "veth", "br-", "virbr", "tailscale", "wg")
 # The suggested static address sits high in the subnet, away from where most routers hand out DHCP leases.
 SUGGESTED_HOST_NUMBER = 200
 # Asked on other screens, not on the secrets screen.
-SECRETS_OWNED_BY_OTHER_SECTIONS = {"WIFI_PASSPHRASE", "RESTIC_PASSWORD"}
+SECRETS_OWNED_BY_OTHER_SECTIONS = {"WIFI_PASSPHRASE", "RESTIC_PASSWORD", "GDRIVE_CLIENT_ID", "GDRIVE_CLIENT_SECRET",
+                                   "BACKUP_S3_ACCESS_KEY", "BACKUP_S3_SECRET_KEY"}
 OS_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "[SWAP]"}
 
 
@@ -417,11 +422,10 @@ def ask_data(ui, previous):
     return {"format_device": chosen["path"]}
 
 
-def format_data_disk(path):
-    log(f"data: formatting {path}")
-    run("mkfs.ext4", "-F", "-L", "homeserver-data", path)
-    uuid = run("blkid", "-s", "UUID", "-o", "value", path).stdout.strip()
-    return {"device_uuid": uuid, "fstype": "ext4"}
+def format_disk(path, label):
+    log(f"formatting {path} as {label}")
+    run("mkfs.ext4", "-F", "-L", label, path)
+    return run("blkid", "-s", "UUID", "-o", "value", path).stdout.strip()
 
 
 # ---------- secrets ----------
@@ -494,6 +498,132 @@ def ask_secrets(ui, current):
     return updated
 
 
+# ---------- backups ----------
+
+GDRIVE_SETUP_HELP = """Google Drive needs your own Google OAuth client (rclone's shared one stops working in 2026):
+ 1. console.cloud.google.com: create a project, enable the Google Drive API.
+ 2. OAuth consent screen: External, add yourself as a test user, add the drive.file scope.
+ 3. Credentials: create an OAuth client of type "Desktop app".
+ 4. Publish the app (in Testing mode Google expires the login after a week).
+Then enter the client ID and secret here."""
+
+
+def rclone_authorize_blob(client_id, client_secret):
+    """The base64 config `rclone authorize "drive" <blob>` takes: compact JSON, standard base64, no padding."""
+    config = {"client_id": client_id, "client_secret": client_secret, "scope": "drive.file"}
+    return base64.b64encode(json.dumps(config, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def parse_rclone_token(text):
+    """The token `rclone authorize` prints: JSON, or (newer rclone) base64 of JSON, possibly wrapped in {"token": ...}."""
+    text = text.strip()
+    try:
+        data = json.loads(text) if text.startswith("{") else json.loads(base64.b64decode(text + "=" * (-len(text) % 4)))
+    except ValueError:
+        raise ValueError("That isn't the text rclone printed between the ---> and <--- lines.") from None
+    if isinstance(data.get("token"), str):
+        data = json.loads(data["token"])
+    if not data.get("refresh_token"):
+        raise ValueError("The token has no refresh_token; run rclone authorize again.")
+    return data
+
+
+def render_rclone_conf(client_id, client_secret, token):
+    return ("[gdrive]\ntype = drive\n"
+            f"client_id = {client_id}\nclient_secret = {client_secret}\n"
+            f"scope = drive.file\ntoken = {json.dumps(token, separators=(',', ':'))}\n")
+
+
+def generate_restic_password():
+    return random_secrets.token_urlsafe(24)
+
+
+def ask_backup(ui, previous, current_secrets, data_uuid):
+    """Destinations for the nightly restic backup. Returns (backup answers, secret updates, rclone.conf text or None)."""
+    previous_names = {d["name"] for d in (previous or {}).get("destinations", [])}
+    destinations, updates, rclone_conf = [], {}, None
+
+    if ui.yesno("Backup: USB disk", "Back up to a USB disk plugged into the server? (fast restores)"):
+        candidates = [c for c in data_candidates(run_json("lsblk", "-J", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,UUID,LABEL,MOUNTPOINTS"))
+                      if c["uuid"] != data_uuid or c["empty"]]
+        if not candidates:
+            ui.message("Backup: USB disk", "No spare disk found. Plug the USB disk in and run: sudo homeserver setup backup")
+        else:
+            items = [(c["path"], f"{c['size']:>7}  " + ("empty, will be formatted" if c["empty"] else f"{c['fstype']} {c['label']}".strip()))
+                     for c in candidates]
+            chosen = next(c for c in candidates if c["path"] == ui.menu("Backup: USB disk", "Which disk?", items))
+            if chosen["empty"]:
+                name = Path(chosen["path"]).name
+                if ui.input("Format disk", f"{chosen['path']} ({chosen['size']}) will be ERASED. Type {name} to confirm:") != name:
+                    raise Cancelled
+                destinations.append({"name": "usb", "type": "local", "format_device": chosen["path"]})
+            else:
+                destinations.append({"name": "usb", "type": "local", "uuid": chosen["uuid"], "fstype": chosen["fstype"]})
+
+    if ui.yesno("Backup: Google Drive", "Back up to Google Drive (encrypted before upload)?" +
+                ("\nYour current Google Drive login is kept unless you set it up again." if "gdrive" in previous_names else "")):
+        if "gdrive" in previous_names and RCLONE_CONF.exists() and not ui.yesno("Backup: Google Drive", "Log in to Google Drive again?"):
+            destinations.append({"name": "gdrive", "type": "rclone"})
+        else:
+            ui.message("Backup: Google Drive", GDRIVE_SETUP_HELP)
+            client_id = ui.input("Backup: Google Drive", "OAuth client ID:", current_secrets.get("GDRIVE_CLIENT_ID", ""))
+            client_secret = ui.password("Backup: Google Drive", "OAuth client secret:") or current_secrets.get("GDRIVE_CLIENT_SECRET", "")
+            blob = rclone_authorize_blob(client_id, client_secret)
+            ui.message("Backup: Google Drive", "On your Mac (brew install rclone), run:\n\n"
+                       f'rclone authorize "drive" "{blob}"\n\nLog in in the browser that opens, then copy what it prints '
+                       "between ---> and <---End paste.")
+            while True:
+                try:
+                    token = parse_rclone_token(ui.input("Backup: Google Drive", "Paste the result:"))
+                    break
+                except ValueError as e:
+                    ui.message("Backup: Google Drive", str(e))
+            rclone_conf = render_rclone_conf(client_id, client_secret, token)
+            updates.update({"GDRIVE_CLIENT_ID": client_id, "GDRIVE_CLIENT_SECRET": client_secret})
+            destinations.append({"name": "gdrive", "type": "rclone"})
+
+    if ui.yesno("Backup: S3-compatible", "Add an S3-compatible destination (AWS S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO)?"):
+        old = next((d for d in previous["destinations"] if d["name"] == "s3"), {}) if previous else {}
+        endpoint = ui.input("Backup: S3", "Endpoint URL (e.g. https://<account>.r2.cloudflarestorage.com):", old.get("endpoint", ""))
+        bucket = ui.input("Backup: S3", "Bucket:", old.get("bucket", ""))
+        access_key = ui.input("Backup: S3", "Access key ID:", current_secrets.get("BACKUP_S3_ACCESS_KEY", ""))
+        secret_key = ui.password("Backup: S3", "Secret access key (empty keeps the current one):") or current_secrets.get("BACKUP_S3_SECRET_KEY", "")
+        updates.update({"BACKUP_S3_ACCESS_KEY": access_key, "BACKUP_S3_SECRET_KEY": secret_key})
+        destinations.append({"name": "s3", "type": "s3", "endpoint": endpoint.rstrip("/"), "bucket": bucket})
+
+    if ui.yesno("Backup: SFTP", "Add an SFTP destination (another machine over SSH)?"):
+        old = next((d for d in previous["destinations"] if d["name"] == "sftp"), {}) if previous else {}
+        host = ui.input("Backup: SFTP", "Host:", old.get("host", ""))
+        user = ui.input("Backup: SFTP", "User:", old.get("user", ""))
+        path = ui.input("Backup: SFTP", "Folder on that machine:", old.get("path", "homeserver-backup"))
+        destinations.append({"name": "sftp", "type": "sftp", "host": host, "user": user, "path": path})
+
+    if not any(d["type"] != "local" for d in destinations):
+        if not ui.yesno("Backup", "Nothing is backed up off this laptop: if it's lost or stolen, so is the data.\nContinue anyway?"):
+            raise Cancelled
+
+    if destinations and not current_secrets.get("RESTIC_PASSWORD"):
+        password = ui.password("Backup password", "Backups are encrypted with a password.\nType one, or leave empty to generate a strong one:") \
+            or generate_restic_password()
+        while True:
+            ui.message("Backup password", f"Backup password:\n\n    {password}\n\nSave it in your password manager NOW.\n"
+                                          "Without it nobody, including you, can restore these backups.")
+            if ui.input("Backup password", "Type the last 4 characters to confirm you saved it:") == password[-4:]:
+                break
+        updates["RESTIC_PASSWORD"] = password
+    return {"destinations": destinations}, updates, rclone_conf
+
+
+def prepare_backup_destinations(backup):
+    """Steps that need confirmation first: formatting the USB disk and creating root's SSH key."""
+    for destination in backup["destinations"]:
+        if "format_device" in destination:
+            destination.update({"uuid": format_disk(destination.pop("format_device"), "homeserver-backup"), "fstype": "ext4"})
+    if any(d["type"] == "sftp" for d in backup["destinations"]) and not ROOT_SSH_KEY.exists():
+        ROOT_SSH_KEY.parent.mkdir(mode=0o700, exist_ok=True)
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "homeserver-backup", "-f", str(ROOT_SSH_KEY))
+
+
 # ---------- main ----------
 
 def summary(host, secrets, sections):
@@ -508,6 +638,9 @@ def summary(host, secrets, sections):
         lines.append("App data: " + ("same disk as Ubuntu" if not data.get("device_uuid") and "format_device" not in data
                                      else f"format {data['format_device']}" if "format_device" in data
                                      else f"disk {data['device_uuid']} ({data['fstype']})"))
+    if "backup" in sections:
+        names = [d["name"] for d in host["backup"]["destinations"]]
+        lines.append("Backups:  " + (", ".join(names) if names else "none") + " (nightly at 02:00)")
     if "secrets" in sections:
         keys = [k for k, _ in parse_secrets_example(SECRETS_EXAMPLE.read_text()) if k not in SECRETS_OWNED_BY_OTHER_SECTIONS]
         lines.append("Secrets:  " + ", ".join(f"{k} {'set' if secrets.get(k) else 'empty'}" for k in keys))
@@ -516,7 +649,7 @@ def summary(host, secrets, sections):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Home server setup wizard.")
-    parser.add_argument("section", nargs="?", choices=["all", "network", "data", "secrets"], default="all")
+    parser.add_argument("section", nargs="?", choices=["all", "network", "data", "secrets", "backup"], default="all")
     parser.add_argument("--confirm-network", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--revert-network", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -528,7 +661,7 @@ def main(argv=None):
         return revert_network()
 
     ui = WhiptailUI() if shutil.which("whiptail") else TextUI()
-    sections = ["network", "data", "secrets"] if args.section == "all" else [args.section]
+    sections = ["network", "data", "secrets", "backup"] if args.section == "all" else [args.section]
     host = yaml.safe_load(HOST_YML.read_text()) if HOST_YML.exists() else {}
     secrets = read_env(SECRETS_ENV)
     try:
@@ -540,19 +673,31 @@ def main(argv=None):
             host["data"] = ask_data(ui, host.get("data"))
         if "secrets" in sections:
             secrets.update(ask_secrets(ui, secrets))
+        rclone_conf = None
+        if "backup" in sections:
+            host["backup"], backup_secrets, rclone_conf = ask_backup(
+                ui, host.get("backup"), secrets, (host.get("data") or {}).get("device_uuid", ""))
+            secrets.update(backup_secrets)
         if not ui.yesno("Summary", summary(host, secrets, sections) + "\n\nSave and apply?"):
             raise Cancelled
     except Cancelled:
         raise SystemExit("Setup cancelled; nothing was changed.") from None
 
     if "format_device" in host.get("data", {}):
-        host["data"] = format_data_disk(host["data"]["format_device"])
+        host["data"] = {"device_uuid": format_disk(host["data"]["format_device"], "homeserver-data"), "fstype": "ext4"}
+    if "backup" in sections:
+        prepare_backup_destinations(host["backup"])
+        if rclone_conf:
+            write_file(RCLONE_CONF, rclone_conf, 0o600)
     write_env(SECRETS_ENV, secrets)
     header = "# Written by `homeserver setup`. Change with: sudo homeserver setup [network|data|secrets]\n"
     write_file(HOST_YML, header + yaml.safe_dump(host, sort_keys=False), 0o644)
     log(f"saved sections: {', '.join(sections)}")
     if "network" in sections:
         apply_network(ui, host["network"], secrets.get("WIFI_PASSPHRASE", ""))
+    if ROOT_SSH_KEY.exists() and any(d["type"] == "sftp" for d in host.get("backup", {}).get("destinations", [])):
+        ui.message("Backup: SFTP", "Add this key to ~/.ssh/authorized_keys of the SFTP user:\n\n"
+                                   + ROOT_SSH_KEY.with_suffix(".pub").read_text().strip())
 
 
 if __name__ == "__main__":

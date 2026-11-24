@@ -1,5 +1,7 @@
 """Unit tests for bin/setup-wizard. Run: python3 -B -m unittest discover -s tests"""
+import base64
 import importlib.machinery
+import json
 import importlib.util
 import ipaddress
 import os
@@ -130,8 +132,9 @@ class DataCandidateTests(unittest.TestCase):
 class SecretsTests(unittest.TestCase):
     def test_parses_keys_with_their_help_from_the_real_example(self):
         keys = dict(wizard.parse_secrets_example((REPO / "secrets.env.example").read_text()))
-        self.assertEqual(list(keys), ["CF_TUNNEL_TOKEN", "NOTIFY_URL", "RESTIC_PASSWORD", "WIFI_PASSPHRASE",
-                                      "HOMEPAGE_ALLOWED_HOSTS", "BESZEL_KEY", "BESZEL_TOKEN"])
+        self.assertEqual(list(keys), ["CF_TUNNEL_TOKEN", "NOTIFY_URL", "RESTIC_PASSWORD", "GDRIVE_CLIENT_ID",
+                                      "GDRIVE_CLIENT_SECRET", "BACKUP_S3_ACCESS_KEY", "BACKUP_S3_SECRET_KEY",
+                                      "WIFI_PASSPHRASE", "HOMEPAGE_ALLOWED_HOSTS", "BESZEL_KEY", "BESZEL_TOKEN"])
         self.assertIn("universal token", keys["BESZEL_TOKEN"])
         self.assertIn("install token", keys["CF_TUNNEL_TOKEN"])
         self.assertNotIn("Never commit", keys["CF_TUNNEL_TOKEN"])
@@ -178,6 +181,72 @@ class AskSecretsTests(unittest.TestCase):
         self.assertEqual(result, {"CF_TUNNEL_TOKEN": "eyJold", "NOTIFY_URL": "discord://x",
                                   "HOMEPAGE_ALLOWED_HOSTS": "home.example.com", "BESZEL_KEY": "", "BESZEL_TOKEN": ""})
         self.assertNotIn("RESTIC_PASSWORD", " ".join(ui.prompts))
+
+
+TOKEN = {"access_token": "ya29.x", "token_type": "Bearer", "refresh_token": "1//r", "expiry": "2026-11-24T10:00:00Z"}
+
+
+class RcloneTests(unittest.TestCase):
+    def test_authorize_blob_matches_rclone_format(self):
+        blob = wizard.rclone_authorize_blob("id.apps.googleusercontent.com", "GOCSPX-s")
+        self.assertNotIn("=", blob)
+        decoded = json.loads(base64.b64decode(blob + "=" * (-len(blob) % 4)))
+        self.assertEqual(decoded, {"client_id": "id.apps.googleusercontent.com", "client_secret": "GOCSPX-s", "scope": "drive.file"})
+
+    def test_parses_token_as_json_base64_or_wrapped(self):
+        as_json = json.dumps(TOKEN)
+        as_b64 = base64.b64encode(as_json.encode()).decode().rstrip("=")
+        wrapped = base64.b64encode(json.dumps({"token": as_json}).encode()).decode()
+        for text in (as_json, f"  {as_json}\n", as_b64, wrapped):
+            with self.subTest(text=text[:20]):
+                self.assertEqual(wizard.parse_rclone_token(text)["refresh_token"], "1//r")
+
+    def test_rejects_bad_tokens(self):
+        for text in ("not a token", json.dumps({"access_token": "a"}), "{broken"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                wizard.parse_rclone_token(text)
+
+    def test_rclone_conf(self):
+        conf = wizard.render_rclone_conf("cid", "csecret", TOKEN)
+        self.assertIn("[gdrive]\ntype = drive\n", conf)
+        self.assertIn("scope = drive.file\n", conf)
+        token_line = next(line for line in conf.splitlines() if line.startswith("token = "))
+        self.assertEqual(json.loads(token_line[len("token = "):]), TOKEN)
+
+
+class AskBackupTests(unittest.TestCase):
+    def setUp(self):
+        self._generate = wizard.generate_restic_password
+        wizard.generate_restic_password = lambda: "generated-pass-ABCD"
+
+    def tearDown(self):
+        wizard.generate_restic_password = self._generate
+
+    def test_google_drive_only_with_generated_password(self):
+        ui = FakeUI([False,                       # USB disk
+                     True, "cid", "csecret",      # Google Drive, client id + secret
+                     "garbage", json.dumps(TOKEN),  # first paste is wrong, second is right
+                     False, False,                # S3, SFTP
+                     "",                          # password: generate
+                     "WRONG", "ABCD"])            # confirm last 4 characters, retried until right
+        backup, updates, conf = wizard.ask_backup(ui, None, {}, "")
+        self.assertEqual(backup, {"destinations": [{"name": "gdrive", "type": "rclone"}]})
+        self.assertEqual(updates, {"GDRIVE_CLIENT_ID": "cid", "GDRIVE_CLIENT_SECRET": "csecret",
+                                   "RESTIC_PASSWORD": "generated-pass-ABCD"})
+        self.assertIn("scope = drive.file", conf)
+        self.assertTrue(any('rclone authorize "drive"' in p for p in ui.prompts))
+        self.assertEqual(sum("generated-pass-ABCD" in p for p in ui.prompts), 2)
+
+    def test_existing_password_is_not_asked_again(self):
+        ui = FakeUI([False, False, True, "https://r2.example.com/", "bucket", "AK", "SK", False])
+        backup, updates, _ = wizard.ask_backup(ui, None, {"RESTIC_PASSWORD": "kept"}, "")
+        self.assertEqual(backup["destinations"], [{"name": "s3", "type": "s3", "endpoint": "https://r2.example.com", "bucket": "bucket"}])
+        self.assertNotIn("RESTIC_PASSWORD", updates)
+
+    def test_no_off_site_destination_needs_confirmation(self):
+        ui = FakeUI([False, False, False, False, False])
+        with self.assertRaises(wizard.Cancelled):
+            wizard.ask_backup(ui, None, {}, "")
 
 
 if __name__ == "__main__":

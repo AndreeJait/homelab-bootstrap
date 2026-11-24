@@ -50,6 +50,17 @@ class StackRules(unittest.TestCase):
             with self.subTest(stack=stack.name):
                 self.assertEqual(used - provided, set())
 
+    def test_sqlite_backup_labels_point_at_a_mounted_folder(self):
+        # `homeserver db-dump` reads the folder on the host, so it must be one the container writes to.
+        for stack in STACKS:
+            for name, service in services(stack).items():
+                labels = service.get("labels", {})
+                if labels.get("homeserver.backup.db") != "sqlite":
+                    continue
+                sources = [volume.split(":")[0] for volume in service.get("volumes", [])]
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertIn(labels["homeserver.backup.db.dir"], sources)
+
     def test_stack_env_keys_are_asked_by_the_wizard(self):
         example = (REPO / "secrets.env.example").read_text()
         for keys in STACKS_DEFAULTS["stacks_env"].values():

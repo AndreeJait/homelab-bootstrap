@@ -76,22 +76,28 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
 - **AC-11 No secrets in git.** A pre-commit check fails if `secrets.env` or a token-looking string is staged.
 
 ### Backups
-- **AC-28 Backups on by default.** Backrest runs as a default stack and backs up `/srv/homeserver/data`,
-  the DB dumps (AC-29) and `/etc/homeserver/host.yml` nightly at 02:00 Asia/Jakarta, before auto-updates (AC-26).
-- **AC-29 Database dumps.** At 01:30 `homeserver db-dump` dumps every container labelled
-  `homeserver.backup.db=postgres|mysql|sqlite` to `/srv/homeserver/backups/db/` (pg_dump,
-  mysqldump `--single-transaction`, sqlite3 `.backup`). Backrest's snapshot-start hook aborts the
-  backup if any dump is missing or older than 1 hour.
+- **AC-28 Backups on by default.** `homeserver-backup.timer` runs `homeserver backup` nightly at 02:00 Asia/Jakarta
+  (before auto-updates, AC-26): restic backs up `/srv/homeserver/data`, `user-stacks`, the DB dumps (AC-29) and
+  `/etc/homeserver/host.yml` to every destination. Backrest runs as a default stack as the web UI to browse and
+  restore those repositories. *(Changed 2026-11-24, user decision: restic on the host instead of Backrest's
+  scheduler, because Backrest's config file is undocumented and rewritten by Backrest itself.)*
+- **AC-29 Database dumps.** Each backup run first dumps every running container labelled
+  `homeserver.backup.db=postgres|mysql|sqlite` to `/srv/homeserver/backups/db/` (pg_dumpall, mysqldump/mariadb-dump
+  `--single-transaction`, SQLite online backup of every `*.db` in `homeserver.backup.db.dir`). A failed dump marks
+  the run failed but the file backup still happens. `homeserver db-dump` runs the dumps alone.
 - **AC-30 Choose destinations.** `homeserver setup backup` (also a wizard step) lets the user add one or more
   destinations: local/USB disk, S3-compatible (AWS S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO),
-  SFTP, or any rclone remote (Google Drive, OneDrive, Dropbox, ...). Each destination gets a test
-  upload + read-back before it is saved. Backrest is configured from these answers; no manual UI setup needed.
+  SFTP, or Google Drive (rclone). Google Drive needs the user's own Google OAuth client (rclone's shared client
+  stops working in 2026); the wizard shows the `rclone authorize` command to run on the Mac. A new or changed
+  destination is reached and its repository created during `homeserver apply`, so a wrong setting fails there,
+  not at 02:00. One destination failing never stops the others.
 - **AC-31 Encryption password safety.** The restic repository password is generated (or typed), stored in
   `secrets.env`, and shown once with a clear "save this somewhere off the server" warning;
   setup does not continue until the user confirms. Without it, backups cannot be restored.
-- **AC-32 Restore works.** `homeserver restore` lists snapshots from any destination and restores
-  data folders + DB dumps (re-importing the dumps) on a fresh install. Tested in the VM task.
-- **AC-33 Retention.** Default keep: 7 daily, 4 weekly, 6 monthly; prune weekly. Configurable per destination.
+- **AC-32 Restore works.** `homeserver restore [destination]` lists snapshots, asks for the hostname, stops all
+  apps, restores data, user-stacks and dumps, puts the databases back from the dumps, and starts the apps.
+  `homeserver backup-info` prints the repository URIs and password for connecting Backrest's UI.
+- **AC-33 Retention.** Keep 7 daily, 4 weekly, 6 monthly (`restic forget` after each backup); prune on Sundays.
 
 ### Existing laptops: adopt, reset, clean
 - **AC-12 Adopt existing laptop.** A server not installed from the ISO joins with one command
@@ -147,9 +153,11 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
 - Folder used by a running container → stacks are stopped first.
 - Overlapping paths with different actions → the most specific path wins; the plan shows it.
 
-- Google Drive needs a browser login; the server is headless → `rclone authorize "drive"` runs on the
-  Mac and the token is pasted into the wizard.
-- Cloud destination unreachable at backup time → other destinations still run; notification sent.
+- Google Drive needs a browser login; the server is headless → `rclone authorize "drive" "<blob>"` runs on the
+  Mac and the token is pasted into the wizard. In Google's Testing mode the login expires after a week, so the
+  Google app must be published.
+- Cloud destination unreachable at backup time → other destinations still run; the run is marked failed in
+  `homeserver status` and the backup log (push notification for backup failures: not done yet).
 - Google Drive daily upload limit (about 750 GB/day) slows a large first backup → it resumes next night.
 - Laptop lost entirely → restore needs only: the repo, a destination's credentials, and the restic password.
 

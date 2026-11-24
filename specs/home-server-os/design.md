@@ -225,7 +225,7 @@ Dozzle 8081, Homepage 3000, Dockge 5001. Point Cloudflare Tunnel public hostname
 | dashboard | **Homepage** | One start page with container status + resource widgets. Needs `HOMEPAGE_ALLOWED_HOSTS` (asked in the wizard) to be opened via the tunnel hostname. Config in `data/homepage`, seeded once from `config-seed/` and then yours. |
 | manage | **Dockge** | Web UI for your own compose apps in `user-stacks/` (kept separate so `homeserver apply` never overwrites your edits). |
 | updates | **Watchtower (maintained fork `nickfedor/watchtower`)** | Auto-updates containers nightly (AC-26): `WATCHTOWER_SCHEDULE` at 03:00 Asia/Jakarta, `WATCHTOWER_CLEANUP=true`, notifications to `NOTIFY_URL` (shoutrrr: Telegram/Discord/...). Containers opt out with label `com.centurylinklabs.watchtower.enable=false`; database containers in the default stacks carry it. The original containrrr/watchtower was archived in Dec 2025 and doesn't work with Docker Engine 29+. |
-| backup | **Backrest** | Web UI for restic; nightly encrypted backups to the destinations chosen in setup (see Backups). |
+| backup | **Backrest** | Web UI to browse/restore the restic backups; the nightly backup itself runs on the host (see Backups). |
 
 All bound to `127.0.0.1` and published through the tunnel behind Zero Trust Access.
 
@@ -314,42 +314,49 @@ wasn't. Possible v2 for ISO-installed machines: take an LVM snapshot right after
 
 ### Backups (AC-28 – AC-33)
 
+*Changed 2026-11-24 (user decision): restic runs on the host; Backrest is only the UI.* Backrest's
+`config.json` isn't a documented format (field names are visible in its Go package, version/clock/guid aren't)
+and Backrest rewrites the file, so Ansible can't own it without fighting it on every apply.
+
 ```
-01:30  homeserver-db-dump.timer (host)  ─► docker exec <db> pg_dump / mysqldump / sqlite3 .backup
-                                           └► /srv/homeserver/backups/db/<container>.<ext>
-02:00  Backrest plan "nightly"          ─► hook CONDITION_SNAPSHOT_START: check dumps < 1h old (else abort)
-                                           └► restic backup → every destination (encrypted)
-03:00  Watchtower                       ─► updates containers after a fresh backup
+02:00  homeserver-backup.timer → `homeserver backup`
+         1. db-dump: every running container with homeserver.backup.db=… → /srv/homeserver/backups/db/
+         2. for each /etc/homeserver/restic/<destination>.env:
+              restic backup --tag nightly data/ user-stacks/ backups/db/ /etc/homeserver/host.yml
+              restic forget --tag nightly --keep-daily 7 --keep-weekly 4 --keep-monthly 6 [--prune on Sundays]
+         3. "=== backup result ok|failed: <destinations>" in /var/log/homeserver/backup.log,
+            last success per destination in /var/lib/homeserver/backup-<name>.ok (shown by `homeserver status`)
+03:00  Watchtower updates containers
 ```
 
-- **Dumps run on the host, not in Backrest**, so Backrest needs no Docker socket (socket access = root).
-  Backrest mounts data and dumps read-only.
-- Default stacks label their DBs: Uptime Kuma and Beszel use SQLite → `homeserver.backup.db=sqlite`
-  + `homeserver.backup.db.path=<file>`. Postgres/MySQL labels read user/db from the container's env.
-- **Destinations** (wizard step "Backup", or `homeserver setup backup`), saved in `host.yml`, credentials in `secrets.env`:
+- **Dumps run on the host**, so nothing needs a Docker socket beyond what the host already has.
+  SQLite apps (Uptime Kuma, Beszel) carry `homeserver.backup.db: sqlite` + `homeserver.backup.db.dir`
+  (a unit test checks the folder is one of the container's mounts); every `*.db` there is copied with SQLite's
+  online backup API, which is safe while the app writes. Postgres/MySQL read user/password from the container env.
+- **Destinations** (wizard step "backup", saved in `host.yml`; secrets in `secrets.env`). The `backup` role turns
+  them into `/etc/homeserver/restic/<name>.env` (0600, single-quoted values) and removes files of deleted ones:
 
-  | Type | restic repo | Asks for |
+  | Type | restic repo | From the wizard |
   | --- | --- | --- |
-  | USB / local disk | `/mnt/backup/restic` (mounted by UUID) | which disk |
-  | S3-compatible (S3, R2, B2, Wasabi, MinIO) | `s3:<endpoint>/<bucket>/homeserver` | endpoint, bucket, access key, secret |
-  | SFTP | `sftp:user@host:/path` | host, user, SSH key |
-  | rclone (Google Drive, OneDrive, Dropbox, ...) | `rclone:<remote>:homeserver-backup` | provider, then token (below) |
+  | USB disk (`local`) | `/mnt/backup/homeserver-restic` | disk (formatted ext4 `homeserver-backup` only after typing its name); fstab `noauto,x-systemd.automount,nofail`, so an unplugged disk fails only that destination |
+  | Google Drive (`rclone`) | `rclone:gdrive:homeserver-backup` | own OAuth client ID/secret → `rclone authorize "drive" "<base64 {client_id, client_secret, scope: drive.file}>"` on the Mac → pasted token → `/etc/homeserver/rclone/rclone.conf` (0600) |
+  | S3-compatible | `s3:<endpoint>/<bucket>/homeserver` | endpoint, bucket, access key, secret |
+  | SFTP | `sftp:<user>@<host>:<path>` | host, user, folder; root's ed25519 key is created and shown to add on the other machine; `-oStrictHostKeyChecking=accept-new -oBatchMode=yes` |
 
-- **Google Drive / OneDrive login on a headless server:** the wizard prints
-  `rclone authorize "drive"`; you run it on the Mac (browser opens, log in), paste the token back.
-  Written to `/etc/homeserver/rclone.conf` (0600), mounted read-only into Backrest.
-- Each destination: `restic init` (or reuse an existing repo), test backup of a small file, read it back,
-  then saved. Backrest's `config.json` is rendered by Ansible from `host.yml`, so a reset or new laptop
-  gets the same plans without clicking in the UI.
-- **Restic password:** one per server, generated with 32 random characters (or typed), in `secrets.env`.
-  Shown once with a warning to save it in a password manager; restore is impossible without it.
-- **Restore** (`homeserver restore`): choose destination → snapshot → folders; stops affected stacks,
-  restores files, re-imports dumps (`psql`, `mysql`, copy SQLite file), starts stacks.
-- Retention via Backrest plan: `--keep-daily 7 --keep-weekly 4 --keep-monthly 6`, prune Sundays.
-- Default selection in the wizard (decision Q11): **USB disk + Google Drive**. Skipping either is allowed;
-  skipping both shows a warning that the server has no off-machine backup.
-- Google Drive remote created with `scope = drive.file` (rclone can only see files it created, not the
-  rest of your Drive) and `root_folder_id` of a `homeserver-backup` folder.
+- A changed destination file notifies a handler that runs `homeserver backup init`: reaches each repository
+  and creates it if missing (AC-30's reachability check), so a wrong setting fails the apply, not the 02:00 run.
+- **Restic password:** typed or generated (24 random bytes, URL-safe) in the wizard, shown once; the wizard
+  continues only after the last 4 characters are typed back (AC-31). Stored in `secrets.env` and
+  `/etc/homeserver/restic/password` (0600).
+- **Backrest (UI only):** `stacks/backup`, `127.0.0.1:9898`, state in `/srv/homeserver/backrest/` (outside
+  `data/`, so the backup doesn't back up its own cache), rclone login mounted at `/root/.config/rclone`, USB disk
+  at `/mnt/backup` (`rslave`), UI restores land in `/srv/homeserver/restore`. Connect each repository once in its
+  UI using `sudo homeserver backup-info`.
+- **Restore** (`homeserver restore [destination]`): pick destination → `restic snapshots` → snapshot (default
+  latest) → type the hostname → stop every compose stack → `restic restore --target / --include data, user-stacks,
+  backups/db` → put SQLite dumps back over the live files (removing stale `-wal`/`-shm`), re-import Postgres/MySQL
+  dumps into the started DB container → start the stacks.
+- Not done yet: push notification when a backup fails (NOTIFY_URL is only used by Watchtower so far).
 
 ### Secrets (AC-11, AC-23)
 - Entered in the wizard at first boot (typed/pasted, or `secrets.env` loaded from a USB stick).

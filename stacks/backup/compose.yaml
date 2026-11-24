@@ -1,0 +1,25 @@
+# Backrest: web UI to browse and restore the restic backups (spec AC-28). The nightly backup
+# itself runs on the host (homeserver-backup.timer). Connect a repository once in the UI with
+# the URI and password shown by `sudo homeserver backup-info`.
+services:
+  backrest:
+    image: garethgeorge/backrest:latest
+    container_name: backrest
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:9898:9898
+    volumes:
+      - /srv/homeserver/backrest/data:/data
+      - /srv/homeserver/backrest/config:/config
+      - /srv/homeserver/backrest/cache:/cache
+      # Google Drive login (rclone refreshes the token in place).
+      - /etc/homeserver/rclone:/root/.config/rclone
+      # USB backup disk; rslave so the automount shows up inside the container.
+      - /mnt/backup:/mnt/backup:rslave
+      # Restores from the UI land here; copy what you need back into data/.
+      - /srv/homeserver/restore:/restore
+    environment:
+      TZ: ${TZ}
+      BACKREST_DATA: /data
+      BACKREST_CONFIG: /config/config.json
+      XDG_CACHE_HOME: /cache
