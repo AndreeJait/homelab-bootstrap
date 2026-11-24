@@ -25,6 +25,7 @@ approved: 2026-11-24
 - [x] T12 `homeserver reset`: plan builder, user removal (AC-27), `--reconfigure`, hostname prompt, backup, systemd-run re-exec, wipe steps, re-apply — AC-13 – AC-17 — `bin/homeserver`, `ansible/reset.yml` (on-device test in T13)
 - [x] T12b Folder picker (whiptail + text fallback), defaults in `bin/reset`, protected-path check, `homeserver clean` — AC-18 – AC-21 — `bin/homeserver`, `ansible/group_vars/all.yml` (on-device test in T13)
 - [ ] T13 Test reset in a VM that was "messed up" on purpose (extra packages, containers, users, edited netplan); verify plan output, wrong-hostname abort, SSH-drop survival, keep/clean/remove per folder, protected paths refused, symlink to `/etc` refused, mount point never removed, and that AC-4 – AC-9 pass after — AC-13 – AC-17
+- [x] T14 Password gate (Caddy basic_auth) in front of every web app, hash made only when the password changes — AC-34 — `stacks/gate/`, `ansible/roles/stacks/`, `secrets.env.example` (on-device test in T9/T10)
 
 ## Verification log
 
@@ -168,3 +169,15 @@ approved: 2026-11-24
 - Bug found on the real server: writing `/sys/module/kernel/parameters/consoleblank` fails ("Permission denied",
   the parameter is read-only). Removed the runtime step; `consoleblank=60` on the kernel command line applies from
   the next boot (design updated). syntax-check ok, ansible-lint `production`.
+
+### 2026-11-25 — T14 password gate (user decision)
+- Real Caddy v2.10.2 (arm64) with the repo's Caddyfile: `caddy validate` → valid. Run on a test port with the app names
+  pointed at 6 local test servers: no password / wrong password / wrong user → 401; right password → each of home.,
+  beszel., uptime., logs., dockge., backup. reaches its own app (200); `home.example.co.id` works; `homex.` and unknown
+  hosts → 404 page, and only after the password. First version used `host home.*`, which only matches one extra label
+  (every real hostname got the 404) → switched to `header_regexp Host ^home\.`.
+- Gate hash logic run as a scratch playbook with a stand-in `docker`: new password → hashed (1 docker call, changed);
+  same password again → 0 docker calls, changed=0; changed password → re-hashed.
+- `python3 -B -m unittest discover -s tests` → 52 OK (`test_stacks`: gate routes exactly the 6 web apps to real
+  containers, nothing else is routed, `basic_auth` present; secrets order now includes GATE_USER/GATE_PASSWORD).
+  ansible-lint `production`, syntax-check ok.

@@ -1,6 +1,5 @@
 # System monitoring (Beszel hub) and uptime checks (Uptime Kuma). Spec AC-9.
-# No published ports (AC-8): the tunnel container reaches them on the homeserver network,
-# e.g. http://beszel:8090 and http://uptime-kuma:3001.
+# No published ports (AC-8): reached through the password gate (stacks/gate/Caddyfile).
 services:
   beszel:
     image: henrygd/beszel:latest

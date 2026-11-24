@@ -156,6 +156,36 @@ Changed when porting:
   starting the install; `confirm-network` then keeps the settings and runs `homeserver apply` (found on the first
   real server: before this, setup stopped half-done when the session dropped). `netplan try` isn't used because its confirmation has to come from the session that dies.
 
+### Password gate (AC-34)
+
+*Added 2026-11-25 (user decision: a password on the server, not only Cloudflare Access).*
+
+```
+browser ─► Cloudflare ─► tunnel container ─► gate (Caddy, :80, basic_auth) ─► homepage:3000 / beszel:8090 / …
+```
+
+- `stacks/gate`: `caddy:2` on the `homeserver` network, `Caddyfile` mounted read-only. Every Cloudflare web
+  hostname points at `http://gate:80`; the gate picks the app from the first label of the hostname
+  (`header_regexp Host ^home\.` etc., so any domain length works; Caddy's `host home.*` only matches one label):
+
+  | Hostname | App |
+  | --- | --- |
+  | `home.<domain>` | `homepage:3000` |
+  | `beszel.<domain>` | `beszel:8090` |
+  | `uptime.<domain>` | `uptime-kuma:3001` |
+  | `logs.<domain>` | `dozzle:8080` |
+  | `dockge.<domain>` | `dockge:5001` |
+  | `backup.<domain>` | `backrest:9898` |
+
+  Anything else gets a 404 page, after the password. SSH (`ssh://host.docker.internal:22`) doesn't go through the
+  gate; it's protected by the SSH key (and optionally Cloudflare Access).
+- `GATE_USER` / `GATE_PASSWORD` in `secrets.env`. Caddy needs a bcrypt hash: the stacks role runs
+  `docker run --rm caddy:2 caddy hash-password --plaintext …` only when the password's SHA-256 differs from the one
+  saved in `/etc/homeserver/gate-hash` (0600, "sha256 bcrypt"), because bcrypt's random salt would otherwise change
+  the `.env` and restart the gate on every apply (AC-10).
+- The gate stack is active only when both values are set; until then the apps simply aren't reachable through the
+  tunnel. Cloudflare Access can still be added in front as a second lock.
+
 ### Ansible runtime
 - `ansible/ansible.cfg` (via `ANSIBLE_CONFIG`) and `ansible/requirements.yml`: Ubuntu's `ansible-core` has no
   collections, so `homeserver apply` installs `community.general` (>=9,<11; `timezone`, `ufw`) into
@@ -198,9 +228,9 @@ Changed when porting:
 - `stacks/tunnel`: `cloudflare/cloudflared` with `tunnel --no-autoupdate run`, `TUNNEL_TOKEN` from the stack's
   `.env` (0600), `extra_hosts: host.docker.internal:host-gateway`. Added to the active stacks only when
   `CF_TUNNEL_TOKEN` is set (otherwise a message says how to add it).
-- Tunnel public hostnames in the Zero Trust dashboard point at container names: `http://homepage:3000`,
-  `http://beszel:8090`, `http://uptime-kuma:3001`, `http://dozzle:8080`, `http://dockge:5001`, `http://backrest:9898`;
-  SSH at `ssh://host.docker.internal:22`. Your own apps in Dockge join `homeserver` the same way.
+- Tunnel public hostnames in the Zero Trust dashboard all point at the password gate, `http://gate:80` (see
+  Password gate); SSH at `ssh://host.docker.internal:22`. Your own apps in Dockge join `homeserver` and get a route
+  in the gate's Caddyfile.
 - Trade-offs accepted: SSH through the tunnel now depends on Docker running (LAN SSH and the console don't);
   the Beszel agent can't use host networking (it must reach the hub by name), so its network-traffic graph shows
   the container's interface — CPU, memory and disk are still the server's.
@@ -224,8 +254,7 @@ Changed when porting:
 
 ### Default app stacks (AC-9) — recommended
 
-No app publishes a port (a unit test enforces it). Tunnel targets by container name: Homepage `homepage:3000`,
-Beszel `beszel:8090`, Uptime Kuma `uptime-kuma:3001`, Dozzle `dozzle:8080`, Dockge `dockge:5001`, Backrest `backrest:9898`.
+No app publishes a port (a unit test enforces it). All web apps are reached through the password gate (see Password gate).
 
 | Stack | App | Why |
 | --- | --- | --- |

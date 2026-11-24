@@ -1,0 +1,43 @@
+# Password gate in front of every app (spec AC-34). Every Cloudflare Tunnel public hostname points at
+# http://gate:80; the browser asks for GATE_USER / GATE_PASSWORD, then the first part of the hostname picks
+# the app: home.<your domain> → Homepage, beszel.<…> → Beszel, and so on, for any domain length
+# (a `host home.*` matcher would only match one more label). TLS ends at Cloudflare.
+{
+	admin off
+	auto_https off
+}
+
+:80 {
+	basic_auth {
+		{$GATE_USER} {$GATE_PASSWORD_HASH}
+	}
+
+	@home header_regexp Host ^home\.
+	handle @home {
+		reverse_proxy homepage:3000
+	}
+	@beszel header_regexp Host ^beszel\.
+	handle @beszel {
+		reverse_proxy beszel:8090
+	}
+	@uptime header_regexp Host ^uptime\.
+	handle @uptime {
+		reverse_proxy uptime-kuma:3001
+	}
+	@logs header_regexp Host ^logs\.
+	handle @logs {
+		reverse_proxy dozzle:8080
+	}
+	@dockge header_regexp Host ^dockge\.
+	handle @dockge {
+		reverse_proxy dockge:5001
+	}
+	@backup header_regexp Host ^backup\.
+	handle @backup {
+		reverse_proxy backrest:9898
+	}
+
+	handle {
+		respond "No app at {host}. Use home., beszel., uptime., logs., dockge. or backup." 404
+	}
+}

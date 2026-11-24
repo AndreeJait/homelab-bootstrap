@@ -77,6 +77,11 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
   using the saved answers (AC-25); a second run in a row reports zero changes.
 - **AC-11 No secrets in git.** A pre-commit check fails if `secrets.env` or a token-looking string is staged.
 
+- **AC-34 Password before any app.** Every web app is reached only through a password gate: the browser asks
+  for `GATE_USER` / `GATE_PASSWORD` (set in `homeserver setup secrets`) before anything loads; a wrong or missing
+  password gets 401. Without a password set, the gate doesn't run and no app is reachable through the tunnel.
+  *(Added 2026-11-25, user decision.)*
+
 ### Backups
 - **AC-28 Backups on by default.** `homeserver-backup.timer` runs `homeserver backup` nightly at 02:00 Asia/Jakarta
   (before auto-updates, AC-26): restic backs up `/srv/homeserver/data`, `user-stacks`, the DB dumps (AC-29) and

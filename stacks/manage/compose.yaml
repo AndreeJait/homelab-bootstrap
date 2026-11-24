@@ -7,7 +7,7 @@ services:
     image: louislam/dockge:1
     container_name: dockge
     restart: unless-stopped
-    networks: [homeserver]   # tunnel target: http://dockge:5001
+    networks: [homeserver]   # reached through the gate (stacks/gate/Caddyfile)
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOMESERVER_DATA}/dockge:/app/data

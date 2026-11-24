@@ -6,7 +6,7 @@ services:
     image: garethgeorge/backrest:latest
     container_name: backrest
     restart: unless-stopped
-    networks: [homeserver]   # tunnel target: http://backrest:9898
+    networks: [homeserver]   # reached through the gate (stacks/gate/Caddyfile)
     volumes:
       - /srv/homeserver/backrest/data:/data
       - /srv/homeserver/backrest/config:/config

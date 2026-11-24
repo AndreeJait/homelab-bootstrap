@@ -4,7 +4,7 @@ services:
     image: amir20/dozzle:latest
     container_name: dozzle
     restart: unless-stopped
-    networks: [homeserver]   # tunnel target: http://dozzle:8080
+    networks: [homeserver]   # reached through the gate (stacks/gate/Caddyfile)
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 

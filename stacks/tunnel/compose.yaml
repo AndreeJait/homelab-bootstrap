@@ -1,5 +1,6 @@
-# Cloudflare Tunnel connector (spec AC-7). Remotely managed: public hostnames and Access policies live in
-# the Zero Trust dashboard. Point them at container names on the homeserver network, e.g. http://homepage:3000.
+# Cloudflare Tunnel connector (spec AC-7). Remotely managed: public hostnames live in the Zero Trust dashboard.
+# Point every web hostname at the password gate, http://gate:80, named home./beszel./uptime./logs./dockge./backup.
+# <your domain> (stacks/gate/Caddyfile picks the app by that first part).
 # SSH through the tunnel: ssh://host.docker.internal:22 (the firewall allows port 22 from this network).
 # Started once CF_TUNNEL_TOKEN is set.
 services:

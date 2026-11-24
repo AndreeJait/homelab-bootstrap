@@ -5,7 +5,7 @@ services:
     image: ghcr.io/gethomepage/homepage:latest
     container_name: homepage
     restart: unless-stopped
-    networks: [homeserver]   # tunnel target: http://homepage:3000
+    networks: [homeserver]   # reached through the gate (stacks/gate/Caddyfile)
     volumes:
       - ${HOMESERVER_DATA}/homepage:/app/config
       - /var/run/docker.sock:/var/run/docker.sock:ro

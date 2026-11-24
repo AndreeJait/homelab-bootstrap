@@ -1,0 +1,7 @@
+# Remembers which password the hash belongs to, so the next apply doesn't re-hash (see tasks).
+- name: Save the gate password hash
+  ansible.builtin.copy:
+    dest: /etc/homeserver/gate-hash
+    content: "{{ stacks_gate_fingerprint }} {{ stacks_gate_new_hash.stdout | trim }}\n"
+    mode: "0600"
+  no_log: true
