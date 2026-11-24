@@ -4,12 +4,14 @@
   hosts: localhost
   connection: local
   become: true
+  vars:
+    # Shared Docker network for every app and the tunnel container; fixed so the firewall can name it.
+    homeserver_network_subnet: 172.30.0.0/24
   roles:
     - base         # T5: admin user, secrets, packages, timezone, security updates, SSH
     - power        # T5: lid, sleep, screen blanking, battery limit (AC-5)
     - firewall     # T6: ufw (AC-8)
     - docker       # T6: Docker Engine (AC-6)
-    - cloudflared  # T7: Cloudflare Tunnel (AC-7)
     - folders      # T8: data disk mount, /srv/homeserver folders (AC-9, AC-24)
-    - stacks       # T8: default apps (AC-9, AC-26)
+    - stacks       # T8: default apps + Cloudflare Tunnel container (AC-7, AC-9, AC-26)
     - backup       # T8b: restic destinations + nightly timer (AC-28 – AC-33)

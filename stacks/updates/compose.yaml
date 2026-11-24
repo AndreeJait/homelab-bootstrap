@@ -6,6 +6,7 @@ services:
     image: nickfedor/watchtower:latest
     container_name: watchtower
     restart: unless-stopped
+    networks: [homeserver]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
@@ -15,3 +16,7 @@ services:
       WATCHTOWER_CLEANUP: "true"
     # Holds WATCHTOWER_NOTIFICATION_URL only when NOTIFY_URL is set.
     env_file: notify.env
+
+networks:
+  homeserver:
+    external: true

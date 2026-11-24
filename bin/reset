@@ -29,7 +29,8 @@ STATE = Path("/var/lib/homeserver")
 PLAN_FILE = STATE / "reset-plan.json"
 HOMESERVER_DIR = Path("/opt/homeserver")
 INITIAL_STATUS = Path("/var/log/installer/initial-status.gz")
-ADMIN_UID = 1000
+# The installer's first account; used when reset isn't run through sudo.
+INSTALLER_ADMIN_UID = 1000
 # Exit code for "nothing to do" (dry run or cancelled), so the caller doesn't start the wipe.
 NOTHING_TO_DO = 10
 
@@ -101,7 +102,7 @@ def changed_conffiles(verify_output):
     return paths
 
 
-def users_to_remove(entries, admin_uid=ADMIN_UID):
+def users_to_remove(entries, admin_uid):
     """Regular accounts (UID 1000–59999) other than the admin."""
     return sorted(name for name, uid in entries if 1000 <= uid < 60000 and uid != admin_uid)
 
@@ -171,8 +172,9 @@ def render_plan(plan):
         lines.append("Changed config files restored to the package version: "
                      + (", ".join(p for paths in plan["conffiles"].values() for p in paths) or "none"))
         lines.append("Services, timers and cron jobs not from a package: " + (", ".join(plan["units"] + plan["cron"]) or "none"))
-        lines.append("Firewall rules reset; Cloudflare tunnel service removed (the tunnel stays in your dashboard)")
-        lines.append("Kept: admin user, its ~/.ssh, SSH access, /etc/homeserver (setup answers + secrets), network settings")
+        lines.append("Firewall rules reset; the Cloudflare tunnel container goes with Docker (the tunnel stays in your dashboard)")
+        lines.append(f"Kept: your account ({plan['admin']}) and its ~/.ssh, SSH access, /etc/homeserver (setup answers + secrets),"
+                     " network settings")
         lines.append("Afterwards: " + ("setup questions again (sudo homeserver setup)" if plan["reconfigure"]
                                       else "`homeserver apply` sets everything up again"))
     if plan["backup_to"]:
@@ -182,8 +184,18 @@ def render_plan(plan):
 
 # ---------- reading the system ----------
 
+def admin_account():
+    """The account that ran `sudo homeserver reset`: kept with its ~/.ssh. On a laptop set up by hand this
+    may not be UID 1000, so trusting the UID alone could delete the user's own login."""
+    name = os.environ.get("SUDO_USER")
+    try:
+        return pwd.getpwnam(name) if name and name != "root" else pwd.getpwuid(INSTALLER_ADMIN_UID)
+    except KeyError:
+        raise SystemExit("Can't tell which account is yours: run it with sudo from your own account.") from None
+
+
 def admin_home():
-    return Path(pwd.getpwuid(ADMIN_UID).pw_dir)
+    return Path(admin_account().pw_dir)
 
 
 def protected_paths(backup_to=""):
@@ -278,7 +290,7 @@ def system_plan(packages_purged):
     if Path("/var/spool/cron/crontabs/root").exists():
         cron.append("/var/spool/cron/crontabs/root")
     containers = run("docker", "ps", "-aq", check=False).stdout.split() if shutil.which("docker") else []
-    return {"users": users_to_remove(passwd), "conffiles": conffiles, "units": unowned(unit_files),
+    return {"users": users_to_remove(passwd, admin_account().pw_uid), "conffiles": conffiles, "units": unowned(unit_files),
             "cron": cron, "containers": len(containers)}
 
 
@@ -294,7 +306,7 @@ def build_plan(args, ui, mode):
     actions = candidate_folders(extra)
     if ui:
         actions = pick_folders(ui, actions)
-    plan = {"mode": mode, "hostname": hostname, "created": datetime.now().isoformat(timespec="seconds"),
+    plan = {"mode": mode, "hostname": hostname, "admin": admin_account().pw_name, "created": datetime.now().isoformat(timespec="seconds"),
             "folders": describe_folders(actions), "backup_to": "", "reconfigure": getattr(args, "reconfigure", False)}
     if mode == "reset":
         initial = initial_packages()

@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import os
+import pwd
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,7 +47,24 @@ class PackageTests(unittest.TestCase):
 class UserTests(unittest.TestCase):
     def test_removes_regular_users_except_admin(self):
         entries = [("root", 0), ("andree", 1000), ("guest", 1001), ("old", 1500), ("nobody", 65534), ("svc", 999)]
-        self.assertEqual(reset.users_to_remove(entries), ["guest", "old"])
+        self.assertEqual(reset.users_to_remove(entries, 1000), ["guest", "old"])
+
+    def test_keeps_the_sudo_user_even_when_it_is_not_uid_1000(self):
+        # A laptop set up by hand: the installer's account (1000) is someone else, the owner is 1001.
+        entries = [("ubuntu", 1000), ("andree", 1001), ("guest", 1002)]
+        self.assertEqual(reset.users_to_remove(entries, 1001), ["guest", "ubuntu"])
+
+    def test_admin_is_the_account_that_ran_sudo(self):
+        me = pwd.getpwuid(os.getuid())
+        old = os.environ.get("SUDO_USER")
+        os.environ["SUDO_USER"] = me.pw_name
+        try:
+            self.assertEqual(reset.admin_account().pw_uid, me.pw_uid)
+        finally:
+            if old is None:
+                os.environ.pop("SUDO_USER")
+            else:
+                os.environ["SUDO_USER"] = old
 
 
 class RefusalTests(unittest.TestCase):
@@ -118,17 +136,17 @@ class FolderActionTests(unittest.TestCase):
 
 class RenderPlanTests(unittest.TestCase):
     def test_reset_plan_mentions_every_part(self):
-        plan = {"mode": "reset", "hostname": "homeserver", "backup_to": "/media/usb", "reconfigure": False,
+        plan = {"mode": "reset", "hostname": "homeserver", "admin": "andree", "backup_to": "/media/usb", "reconfigure": False,
                 "folders": [{"path": "/srv/homeserver/data", "chosen": "remove", "action": "clean", "mount": True, "size": "2G"}],
                 "containers": 7, "users": ["guest"], "package_baseline": "installer", "packages": ["nginx"],
                 "conffiles": {"systemd": ["/etc/systemd/logind.conf"]}, "units": ["/etc/systemd/system/x.service"], "cron": []}
         text = reset.render_plan(plan)
         for expected in ["clean  /srv/homeserver/data", "never unmounted", "7 containers", "guest", "nginx",
-                         "/etc/systemd/logind.conf", "x.service", "/media/usb", "Kept: admin user", "`homeserver apply`"]:
+                         "/etc/systemd/logind.conf", "x.service", "/media/usb", "your account (andree)", "`homeserver apply`"]:
             self.assertIn(expected, text)
 
     def test_missing_installer_list_means_no_package_purge(self):
-        plan = {"mode": "reset", "hostname": "h", "backup_to": "", "reconfigure": True, "folders": [],
+        plan = {"mode": "reset", "hostname": "h", "admin": "andree", "backup_to": "", "reconfigure": True, "folders": [],
                 "containers": 0, "users": [], "package_baseline": "missing", "packages": [], "conffiles": {},
                 "units": [], "cron": []}
         text = reset.render_plan(plan)

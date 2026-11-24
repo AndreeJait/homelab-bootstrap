@@ -1,12 +1,13 @@
 # Web UI for your own compose apps (Dockge). It manages /srv/homeserver/user-stacks only:
 # the default stacks are managed by this repo and would be overwritten by `homeserver apply`.
+# Put your own apps on the homeserver network too (networks: [homeserver] + external network) so the
+# tunnel can reach them by container name.
 services:
   dockge:
     image: louislam/dockge:1
     container_name: dockge
     restart: unless-stopped
-    ports:
-      - 127.0.0.1:5001:5001
+    networks: [homeserver]   # tunnel target: http://dockge:5001
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOMESERVER_DATA}/dockge:/app/data
@@ -14,3 +15,7 @@ services:
       - /srv/homeserver/user-stacks:/srv/homeserver/user-stacks
     environment:
       DOCKGE_STACKS_DIR: /srv/homeserver/user-stacks
+
+networks:
+  homeserver:
+    external: true

@@ -1,8 +1,14 @@
 - name: Choose the stacks to run
   ansible.builtin.set_fact:
-    stacks_active: "{{ stacks_enabled + (['monitoring-agent'] if beszel_ready else []) }}"
+    stacks_active: "{{ stacks_enabled + (['tunnel'] if tunnel_ready else []) + (['monitoring-agent'] if beszel_ready else []) }}"
   vars:
+    tunnel_ready: "{{ base_secrets.CF_TUNNEL_TOKEN | default('') | length > 0 }}"
     beszel_ready: "{{ (base_secrets.BESZEL_KEY | default('') | length > 0) and (base_secrets.BESZEL_TOKEN | default('') | length > 0) }}"
+
+- name: Explain how to start the Cloudflare Tunnel
+  ansible.builtin.debug:
+    msg: CF_TUNNEL_TOKEN is empty, so the Cloudflare Tunnel isn't started. Add it with `sudo homeserver setup secrets`.
+  when: "'tunnel' not in stacks_active"
 
 - name: Explain how to start the Beszel agent
   ansible.builtin.debug:
@@ -16,6 +22,18 @@
   ansible.builtin.assert:
     that: base_secrets.values() | select('search', "'") | list | length == 0
     fail_msg: A value in /etc/homeserver/secrets.env contains a single quote ('), which compose .env files can't hold.
+
+# Apps publish no ports; they and the tunnel talk on this network by container name (AC-8).
+- name: Read the shared Docker network
+  ansible.builtin.command: docker network inspect homeserver
+  register: stacks_network
+  changed_when: false
+  failed_when: false
+
+- name: Create the shared Docker network
+  ansible.builtin.command: docker network create --subnet {{ homeserver_network_subnet }} homeserver
+  when: stacks_network.rc != 0
+  changed_when: true
 
 - name: Copy the stack files
   ansible.builtin.copy:

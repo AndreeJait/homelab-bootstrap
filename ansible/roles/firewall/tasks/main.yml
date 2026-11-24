@@ -1,4 +1,4 @@
-# Docker-published ports skip ufw; stacks bind to 127.0.0.1 instead (design: Firewall).
+# Apps publish no ports (design: Firewall); the tunnel container reaches them on the homeserver network.
 - name: Check there is a LAN to allow SSH from
   ansible.builtin.assert:
     that: ansible_default_ipv4.network is defined
@@ -11,6 +11,15 @@
     to_port: "22"
     proto: tcp
     comment: home-server-os ssh from lan
+
+# SSH through the tunnel: cloudflared connects from the homeserver Docker network to the host.
+- name: Allow SSH from the tunnel container's network
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ homeserver_network_subnet }}"
+    to_port: "22"
+    proto: tcp
+    comment: home-server-os ssh from cloudflared
 
 - name: Allow outgoing traffic
   community.general.ufw:

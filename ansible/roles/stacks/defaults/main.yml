@@ -3,5 +3,6 @@ stacks_data: /srv/homeserver/data
 stacks_enabled: [monitoring, logs, dashboard, manage, updates, backup]
 # Values each stack's .env gets on top of TZ and HOMESERVER_DATA.
 stacks_env:
+  tunnel: [CF_TUNNEL_TOKEN]
   dashboard: [HOMEPAGE_ALLOWED_HOSTS]
   monitoring-agent: [BESZEL_KEY, BESZEL_TOKEN]

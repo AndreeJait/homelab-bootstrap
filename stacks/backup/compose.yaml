@@ -6,8 +6,7 @@ services:
     image: garethgeorge/backrest:latest
     container_name: backrest
     restart: unless-stopped
-    ports:
-      - 127.0.0.1:9898:9898
+    networks: [homeserver]   # tunnel target: http://backrest:9898
     volumes:
       - /srv/homeserver/backrest/data:/data
       - /srv/homeserver/backrest/config:/config
@@ -23,3 +22,7 @@ services:
       BACKREST_DATA: /data
       BACKREST_CONFIG: /config/config.json
       XDG_CACHE_HOME: /cache
+
+networks:
+  homeserver:
+    external: true

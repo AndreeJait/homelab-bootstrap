@@ -6,14 +6,19 @@ services:
     image: henrygd/beszel-agent:latest
     container_name: beszel-agent
     restart: unless-stopped
-    # Host network so it reports the server's real network and disk usage; it publishes no ports.
-    network_mode: host
+    # On the homeserver network to reach the hub by name; no host network, so the network-traffic graph
+    # shows this container's interface rather than the server's (CPU, memory and disk are the server's).
+    networks: [homeserver]
     volumes:
       - ${HOMESERVER_DATA}/beszel-socket:/beszel_socket
       - ${HOMESERVER_DATA}/beszel-agent:/var/lib/beszel-agent
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       LISTEN: /beszel_socket/beszel.sock
-      HUB_URL: http://localhost:8090
+      HUB_URL: http://beszel:8090
       KEY: ${BESZEL_KEY}
       TOKEN: ${BESZEL_TOKEN}
+
+networks:
+  homeserver:
+    external: true

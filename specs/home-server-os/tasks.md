@@ -13,7 +13,7 @@ approved: 2026-11-24
 - [x] T4b Setup wizard: network (interfaces, DHCP/static recommendation, Wi-Fi), data disk, secrets, `host.yml`, network rollback — AC-4, AC-22 – AC-25 — `bin/setup-wizard`, `tests/` (on-device test in T9; Wi-Fi SSID scan not done yet)
 - [x] T5 Roles `base`, `power` — AC-5 — `ansible/roles/{base,power}/` (on-device test in T9). No `network` role: the wizard owns netplan (T4b).
 - [x] T6 Roles `docker`, `firewall` — AC-6, AC-8 — `ansible/roles/{docker,firewall}/` (on-device test in T9). The 127.0.0.1 publish rule is enforced by the stacks in T8.
-- [x] T7 Role `cloudflared` — AC-7 — `ansible/roles/cloudflared/` (on-device test in T9)
+- [x] T7 Cloudflare Tunnel — AC-7 — now the `tunnel` stack (`stacks/tunnel/`); the host role was replaced on 2026-11-25 (on-device test in T9)
 - [x] T8 Roles `folders`, `stacks` + default stacks incl. Watchtower fork + opt-out labels — AC-9, AC-26 — `ansible/roles/{folders,stacks}/`, `stacks/`, `tests/test_stacks.py` (on-device test in T9)
 - [x] T8b `homeserver backup`/`db-dump`/`backup-info` + nightly timer, DB labels on default stacks, `backup` role, Backrest UI stack — AC-28, AC-29, AC-33 — `bin/homeserver`, `system/homeserver-backup.*`, `stacks/backup/`, `ansible/roles/backup/` (on-device test in T9; failure notification not done)
 - [x] T8c Wizard backup step: destinations (USB, S3-compatible, SFTP, Google Drive with own OAuth client), restic password screen; reachability checked by `backup init` during apply — AC-30, AC-31 — `bin/setup-wizard`, `ansible/roles/backup/handlers/` (on-device test in T9)
@@ -130,3 +130,17 @@ approved: 2026-11-24
 - `shellcheck bin/homeserver bootstrap.sh` → clean.
 - Not verified yet (needs root on a messed-up VM, T13): plan building on a real system, the picker screens,
   apt purge/reinstall, user removal, the detached unit surviving an SSH drop, re-apply afterwards.
+- Fix before first real use (adopting an existing 24.04 server): the admin was assumed to be UID 1000; on a laptop
+  set up by hand the owner may be another UID and would have been deleted with its ~/.ssh. Now the account that ran
+  `sudo` is the admin (plan records it; shown as "Kept: your account (…)"). Tests: sudo user kept when it isn't 1000,
+  `admin_account()` follows `SUDO_USER`. 47 tests OK.
+
+### 2026-11-25 — no published ports, cloudflared in Docker (user decision)
+- Every stack joins the external `homeserver` network (created by the stacks role with subnet 172.30.0.0/24); all
+  `ports:` removed; Beszel agent moved off host networking (`HUB_URL: http://beszel:8090`); new `stacks/tunnel`
+  (cloudflared, token from `.env`, `host.docker.internal:host-gateway`), started only when `CF_TUNNEL_TOKEN` is set;
+  host `cloudflared` role removed; ufw allows SSH from the Docker subnet; `homeserver status` lists containers.
+- `python3 -B -m unittest discover -s tests` → 48 OK. `test_stacks.py` now checks: no `ports`/`network_mode` on any
+  service, every service and stack on the external `homeserver` network, tunnel-target comments name real containers.
+- `ansible-playbook --syntax-check` ok; `ansible-lint --offline` → `production`; shellcheck clean; tunnel `.env`
+  render keeps the token's `==`.

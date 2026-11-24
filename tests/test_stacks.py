@@ -21,20 +21,28 @@ class StackRules(unittest.TestCase):
         for name in STACKS_DEFAULTS["stacks_enabled"] + list(STACKS_DEFAULTS["stacks_env"]):
             self.assertIn(name, names)
 
-    def test_published_ports_bind_to_localhost_only(self):
-        # Docker-published ports skip ufw, so anything not on 127.0.0.1 would be open to the LAN (AC-8).
+    def test_no_service_publishes_ports(self):
+        # Apps are reached only through the tunnel container on the homeserver network (AC-8).
         for stack in STACKS:
             for name, service in services(stack).items():
-                for port in service.get("ports", []):
-                    with self.subTest(stack=stack.name, service=name, port=port):
-                        self.assertTrue(str(port).startswith("127.0.0.1:"))
-
-    def test_only_the_beszel_agent_uses_host_networking(self):
-        for stack in STACKS:
-            for name, service in services(stack).items():
-                if service.get("network_mode") == "host":
-                    self.assertEqual(name, "beszel-agent")
+                with self.subTest(stack=stack.name, service=name):
                     self.assertNotIn("ports", service)
+                    self.assertNotIn("network_mode", service)
+
+    def test_every_service_is_on_the_homeserver_network(self):
+        for stack in STACKS:
+            compose = yaml.safe_load((stack / "compose.yaml").read_text())
+            with self.subTest(stack=stack.name):
+                self.assertEqual(compose.get("networks"), {"homeserver": {"external": True}})
+                for name, service in compose["services"].items():
+                    self.assertEqual(service.get("networks"), ["homeserver"], name)
+
+    def test_tunnel_targets_in_comments_match_container_names(self):
+        for stack in STACKS:
+            text = (stack / "compose.yaml").read_text()
+            names = set(services(stack))
+            for host in re.findall(r"tunnel target: http://([\w-]+):", text):
+                self.assertIn(host, names)
 
     def test_containers_restart_and_have_fixed_names(self):
         for stack in STACKS:

@@ -107,7 +107,8 @@ run_in_docker() {
   local tty=()
   [[ -t 0 ]] && tty=(-t)
   # Same path inside the container, so repo paths stay valid.
-  exec docker run --rm -i "${tty[@]}" -v "$repo_dir:$repo_dir" -w "$repo_dir" ubuntu:24.04 bash -c '
+  # ${tty[@]+...}: macOS bash 3.2 treats an empty array as unset under set -u.
+  exec docker run --rm -i ${tty[@]+"${tty[@]}"} -v "$repo_dir:$repo_dir" -w "$repo_dir" ubuntu:24.04 bash -c '
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xorriso curl ca-certificates openssl >/dev/null
     exec scripts/build-iso.sh "$@"' build-iso "$@"
 }

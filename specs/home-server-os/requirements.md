@@ -61,10 +61,12 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
   on AC or battery; sleep targets are masked; the screen backlight turns off after 1 minute.
 - **AC-6 Docker.** Docker Engine + compose plugin from Docker's apt repo are installed and the
   admin user can run `docker` without sudo.
-- **AC-7 Cloudflare Tunnel.** cloudflared runs as a systemd service using the tunnel token from
-  secrets and reconnects after reboot; no inbound port is opened on the router or host for it.
-- **AC-8 Firewall.** UFW is active: deny incoming by default, allow SSH from the LAN subnet only.
-  No container port is reachable from the LAN unless its stack explicitly opts in.
+- **AC-7 Cloudflare Tunnel.** cloudflared runs as a container (`tunnel` stack) on the shared `homeserver`
+  Docker network, using the tunnel token from secrets, and reconnects after reboot; no inbound port is opened
+  on the router or host for it. *(Changed 2026-11-25, user decision: was a host systemd service.)*
+- **AC-8 Firewall.** UFW is active: deny incoming by default, allow SSH from the LAN subnet and from the
+  `homeserver` Docker network (SSH through the tunnel). No app publishes a port at all: apps are reached only
+  by the tunnel container, by container name. *(Changed 2026-11-25: was ports bound to 127.0.0.1.)*
 - **AC-9 Folders & apps.** The folder layout under `/srv/homeserver` exists with correct owners,
   and the default app stacks are running.
 - **AC-26 Automatic container updates.** Containers update themselves nightly (02:00–05:00 Asia/Jakarta),

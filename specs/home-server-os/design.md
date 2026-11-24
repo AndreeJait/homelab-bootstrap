@@ -56,7 +56,6 @@ home-server-os/
 │       ├── power/            # lid, sleep, backlight, battery threshold
 │       ├── docker/
 │       ├── firewall/         # ufw
-│       ├── cloudflared/
 │       ├── folders/
 │       └── stacks/           # copies stacks/*, docker compose up -d
 ├── stacks/
@@ -182,20 +181,29 @@ Changed when porting:
 
 ### Firewall (AC-8)
 - `ufw default deny incoming`, `default allow outgoing`, allow TCP 22 from the LAN subnet
-  (`ansible_default_ipv4.network/prefix`, so it follows DHCP or static). The SSH rule is added before ufw is enabled.
-- **Important gotcha:** ports published by Docker (`ports: "8080:80"`) skip UFW entirely.
-  Rule: every stack publishes on `127.0.0.1` only (`"127.0.0.1:8080:80"`). cloudflared runs on the
-  host, so it reaches `localhost:8080` and Zero Trust puts the login in front. A stack that must be
-  reachable on the LAN sets `lan: true` in `group_vars` and gets an explicit UFW rule.
+  (`ansible_default_ipv4.network/prefix`, so it follows DHCP or static) and from `homeserver_network_subnet`
+  (172.30.0.0/24, for SSH through the tunnel container). The SSH rules are added before ufw is enabled.
+- **Why no app publishes ports:** ports published by Docker (`ports: "8080:80"`) skip UFW entirely, so any
+  published port would be open to the LAN. Apps publish nothing; the tunnel container reaches them on the
+  `homeserver` network and Zero Trust puts the login in front (see below).
 
-### Cloudflare Tunnel (AC-7)
-- Install `cloudflared` from Cloudflare's apt repo (`cloudflare-public-v2.gpg`, suite `any`). Own unit
-  `/etc/systemd/system/cloudflared.service` runs `cloudflared --no-autoupdate tunnel run` with
-  `EnvironmentFile=/etc/homeserver/cloudflared.env` (`TUNNEL_TOKEN=`, 0600): unlike `cloudflared service install`,
-  a changed token is picked up on the next apply and the token isn't visible in the unit or `ps`.
-  Remotely-managed tunnel: hostnames and Access policies stay in the Zero Trust dashboard.
-  Empty `CF_TUNNEL_TOKEN` → the role is skipped with a message (AC-23).
-- Runs on the host (not in Docker) so SSH-over-tunnel keeps working even if Docker is broken.
+### Cloudflare Tunnel (AC-7) and app networking (AC-8)
+
+*Changed 2026-11-25 (user decision): no app publishes a port; cloudflared runs in Docker.*
+- `stacks` role creates the external Docker network `homeserver` with a fixed subnet
+  (`homeserver_network_subnet: 172.30.0.0/24`, play var in `site.yml`) before any stack starts. Every service joins
+  it; no service has `ports:` or `network_mode` (unit-tested).
+- `stacks/tunnel`: `cloudflare/cloudflared` with `tunnel --no-autoupdate run`, `TUNNEL_TOKEN` from the stack's
+  `.env` (0600), `extra_hosts: host.docker.internal:host-gateway`. Added to the active stacks only when
+  `CF_TUNNEL_TOKEN` is set (otherwise a message says how to add it).
+- Tunnel public hostnames in the Zero Trust dashboard point at container names: `http://homepage:3000`,
+  `http://beszel:8090`, `http://uptime-kuma:3001`, `http://dozzle:8080`, `http://dockge:5001`, `http://backrest:9898`;
+  SSH at `ssh://host.docker.internal:22`. Your own apps in Dockge join `homeserver` the same way.
+- Trade-offs accepted: SSH through the tunnel now depends on Docker running (LAN SSH and the console don't);
+  the Beszel agent can't use host networking (it must reach the hub by name), so its network-traffic graph shows
+  the container's interface — CPU, memory and disk are still the server's.
+- The host cloudflared role is gone; `homeserver reset` still disables a host `cloudflared.service` left over from
+  a hand-made setup.
 
 ### Folders (AC-9)
 ```
@@ -214,8 +222,8 @@ Changed when porting:
 
 ### Default app stacks (AC-9) — recommended
 
-All published ports bind to `127.0.0.1` (a unit test enforces it): Beszel 8090, Uptime Kuma 3001,
-Dozzle 8081, Homepage 3000, Dockge 5001. Point Cloudflare Tunnel public hostnames at `http://localhost:<port>`.
+No app publishes a port (a unit test enforces it). Tunnel targets by container name: Homepage `homepage:3000`,
+Beszel `beszel:8090`, Uptime Kuma `uptime-kuma:3001`, Dozzle `dozzle:8080`, Dockge `dockge:5001`, Backrest `backrest:9898`.
 
 | Stack | App | Why |
 | --- | --- | --- |
@@ -228,7 +236,7 @@ Dozzle 8081, Homepage 3000, Dockge 5001. Point Cloudflare Tunnel public hostname
 | updates | **Watchtower (maintained fork `nickfedor/watchtower`)** | Auto-updates containers nightly (AC-26): `WATCHTOWER_SCHEDULE` at 03:00 Asia/Jakarta, `WATCHTOWER_CLEANUP=true`, notifications to `NOTIFY_URL` (shoutrrr: Telegram/Discord/...). Containers opt out with label `com.centurylinklabs.watchtower.enable=false`; database containers in the default stacks carry it. The original containrrr/watchtower was archived in Dec 2025 and doesn't work with Docker Engine 29+. |
 | backup | **Backrest** | Web UI to browse/restore the restic backups; the nightly backup itself runs on the host (see Backups). |
 
-All bound to `127.0.0.1` and published through the tunnel behind Zero Trust Access.
+None publishes a port; all are reached through the tunnel container behind Zero Trust Access.
 
 ### Re-apply (AC-10)
 `homeserver apply` = install git + ansible-core if missing → `git pull --ff-only` if `/opt/homeserver` is a
@@ -278,7 +286,9 @@ done), then asks (on `/dev/tty`, so it works piped) whether to run `homeserver s
   (logind/grub/tmpfiles drop-ins, auto-upgrades, Docker/Cloudflare apt sources + keys, `/etc/docker`); sleep targets unmasked.
 - Services/timers in `/etc/systemd/system` and files in `/etc/cron.d` that no package owns (`dpkg -S`), plus root's
   crontab, are disabled and deleted; `homeserver-firstboot.service` is kept.
-- Users (AC-27): every account with UID 1000–59999 except the admin (UID 1000): `loginctl terminate-user`,
+- Users (AC-27): every account with UID 1000–59999 except the admin — the account that ran `sudo`
+  (`SUDO_USER`; UID 1000 only when there is no sudo user), so an adopted laptop whose owner isn't UID 1000
+  keeps its login: `loginctl terminate-user`,
   `pkill -KILL`, `crontab -r`, `userdel -r`.
 - Repo: if `/opt/homeserver` is a clone: `git fetch` → `reset --hard @{upstream}` → `clean -fdx` (skipped quietly offline).
 
@@ -352,7 +362,7 @@ and Backrest rewrites the file, so Ansible can't own it without fighting it on e
 - **Restic password:** typed or generated (24 random bytes, URL-safe) in the wizard, shown once; the wizard
   continues only after the last 4 characters are typed back (AC-31). Stored in `secrets.env` and
   `/etc/homeserver/restic/password` (0600).
-- **Backrest (UI only):** `stacks/backup`, `127.0.0.1:9898`, state in `/srv/homeserver/backrest/` (outside
+- **Backrest (UI only):** `stacks/backup`, tunnel target `http://backrest:9898`, state in `/srv/homeserver/backrest/` (outside
   `data/`, so the backup doesn't back up its own cache), rclone login mounted at `/root/.config/rclone`, USB disk
   at `/mnt/backup` (`rslave`), UI restores land in `/srv/homeserver/restore`. Connect each repository once in its
   UI using `sudo homeserver backup-info`.
