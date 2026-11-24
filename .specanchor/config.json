@@ -1,4 +1,4 @@
 {
   "version": 1,
-  "specsRoot": "../specs/home-server-os"
+  "specsRoot": "specs"
 }
