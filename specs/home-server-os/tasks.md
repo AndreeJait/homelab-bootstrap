@@ -161,3 +161,7 @@ approved: 2026-11-24
   upstream, otherwise applies the copy. `bootstrap.sh` extracts with `--no-same-owner` so `/opt/homeserver` is
   root-owned. Checked in a scratch folder: copy without upstream → applied as is; clone with upstream → pulled;
   copy without `.git` → applied as is. shellcheck clean.
+- Bug found on the real server: `power` failed with "Destination directory /etc/systemd/logind.conf.d does not exist"
+  (copy doesn't create parents; a fresh 24.04 has no such folder). All `dest:` paths checked: `power` now creates
+  `/etc/systemd/logind.conf.d` and `/etc/default/grub.d`, `docker` creates `/etc/apt/keyrings` and `/etc/docker`;
+  the rest are always present or created earlier. syntax-check ok, ansible-lint `production`.

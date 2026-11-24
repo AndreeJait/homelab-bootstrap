@@ -9,6 +9,13 @@
   register: docker_architecture
   changed_when: false
 
+- name: Create folders for Docker's apt key and daemon settings
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: [/etc/apt/keyrings, /etc/docker]
+
 - name: Add Docker's signing key
   ansible.builtin.get_url:
     url: https://download.docker.com/linux/ubuntu/gpg

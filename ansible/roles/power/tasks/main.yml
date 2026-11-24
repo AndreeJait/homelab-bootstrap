@@ -1,3 +1,11 @@
+# A fresh Ubuntu doesn't always have these drop-in folders, and copy doesn't create parents.
+- name: Create drop-in folders
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: [/etc/systemd/logind.conf.d, /etc/default/grub.d]
+
 - name: Keep running with the lid closed
   ansible.builtin.copy:
     dest: /etc/systemd/logind.conf.d/homeserver.conf
