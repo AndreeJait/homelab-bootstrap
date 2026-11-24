@@ -1,0 +1,25 @@
+# System monitoring (Beszel hub) and uptime checks (Uptime Kuma). Spec AC-9.
+# Ports bind to 127.0.0.1 only: reach them through the Cloudflare Tunnel (AC-8).
+services:
+  beszel:
+    image: henrygd/beszel:latest
+    container_name: beszel
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:8090:8090
+    volumes:
+      - ${HOMESERVER_DATA}/beszel:/beszel_data
+      - ${HOMESERVER_DATA}/beszel-socket:/beszel_socket
+    environment:
+      TZ: ${TZ}
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:2
+    container_name: uptime-kuma
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:3001:3001
+    volumes:
+      - ${HOMESERVER_DATA}/uptime-kuma:/app/data
+    environment:
+      TZ: ${TZ}

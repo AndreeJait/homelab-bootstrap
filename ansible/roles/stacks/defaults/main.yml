@@ -1,0 +1,7 @@
+stacks_root: /srv/homeserver/stacks
+stacks_data: /srv/homeserver/data
+stacks_enabled: [monitoring, logs, dashboard, manage, updates]
+# Values each stack's .env gets on top of TZ and HOMESERVER_DATA.
+stacks_env:
+  dashboard: [HOMEPAGE_ALLOWED_HOSTS]
+  monitoring-agent: [BESZEL_KEY, BESZEL_TOKEN]

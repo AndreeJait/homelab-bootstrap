@@ -1,0 +1,17 @@
+# Nightly container updates (AC-26) with the maintained Watchtower fork; the original
+# containrrr/watchtower is archived. Opt a container out with the label
+#   com.centurylinklabs.watchtower.enable: "false"
+services:
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TZ: ${TZ}
+      # 03:00 every day: after the 02:00 backup. Six fields: seconds first.
+      WATCHTOWER_SCHEDULE: "0 0 3 * * *"
+      WATCHTOWER_CLEANUP: "true"
+    # Holds WATCHTOWER_NOTIFICATION_URL only when NOTIFY_URL is set.
+    env_file: notify.env

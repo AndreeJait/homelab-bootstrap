@@ -7,18 +7,18 @@ approved: 2026-11-24
 # Home Server OS — Tasks
 
 - [x] T1 Repo skeleton, `.gitignore`, `secrets.env.example`, pre-commit hook — AC-11, AC-23 — `.gitignore`, `.githooks/`
-- [ ] T2 `autoinstall/autoinstall.yaml.tmpl` with storage confirmation + late-commands (written; boot test in T9) — AC-1, AC-2 — `autoinstall/`
-- [ ] T3 `scripts/build-iso.sh` (Docker + xorriso, checksum verify, `--release`, `--yes-wipe`, repo on ISO, refuse secrets) — AC-1, AC-2 — `scripts/` (written; real ISO build needs T4, verified in T9)
-- [ ] T4 `bin/homeserver` + `homeserver-firstboot.service` + SSH profile hook — AC-3, AC-10 — `bin/`, `system/`, `ansible/site.yml` (written; on-device test in T9)
-- [ ] T4b Setup wizard: network (interfaces, DHCP/static recommendation, Wi-Fi), data disk, secrets, `host.yml`, network rollback — AC-4, AC-22 – AC-25 — `bin/setup-wizard`, `tests/` (written; on-device test in T9; Wi-Fi SSID scan not done)
-- [ ] T5 Roles `base`, `power` — AC-5 — `ansible/roles/{base,power}/` (written; on-device test in T9). No `network` role: the wizard owns netplan (T4b).
-- [ ] T6 Roles `docker`, `firewall` — AC-6, AC-8 — `ansible/roles/{docker,firewall}/` (written; on-device test in T9). The 127.0.0.1 publish rule is enforced by the stacks in T8.
-- [ ] T7 Role `cloudflared` — AC-7 — `ansible/roles/cloudflared/` (written; on-device test in T9)
-- [ ] T8 Roles `folders`, `stacks` + default stacks incl. Watchtower fork + opt-out labels — AC-9, AC-26 — `ansible/roles/{folders,stacks}/`, `stacks/`
+- [x] T2 `autoinstall/autoinstall.yaml.tmpl` with storage confirmation + late-commands (boot test in T9) — AC-1, AC-2 — `autoinstall/`
+- [x] T3 `scripts/build-iso.sh` (Docker + xorriso, checksum verify, `--release`, `--yes-wipe`, repo on ISO, refuse secrets) — AC-1, AC-2 — `scripts/` (real ISO build + install verified in T9)
+- [x] T4 `bin/homeserver` + `homeserver-firstboot.service` + SSH profile hook — AC-3, AC-10 — `bin/`, `system/`, `ansible/site.yml` (on-device test in T9)
+- [x] T4b Setup wizard: network (interfaces, DHCP/static recommendation, Wi-Fi), data disk, secrets, `host.yml`, network rollback — AC-4, AC-22 – AC-25 — `bin/setup-wizard`, `tests/` (on-device test in T9; Wi-Fi SSID scan not done yet)
+- [x] T5 Roles `base`, `power` — AC-5 — `ansible/roles/{base,power}/` (on-device test in T9). No `network` role: the wizard owns netplan (T4b).
+- [x] T6 Roles `docker`, `firewall` — AC-6, AC-8 — `ansible/roles/{docker,firewall}/` (on-device test in T9). The 127.0.0.1 publish rule is enforced by the stacks in T8.
+- [x] T7 Role `cloudflared` — AC-7 — `ansible/roles/cloudflared/` (on-device test in T9)
+- [x] T8 Roles `folders`, `stacks` + default stacks incl. Watchtower fork + opt-out labels — AC-9, AC-26 — `ansible/roles/{folders,stacks}/`, `stacks/`, `tests/test_stacks.py` (on-device test in T9)
 - [ ] T8b `homeserver db-dump` + timer, DB labels on default stacks, Backrest stack with rendered config + snapshot-start hook — AC-28, AC-29, AC-33 — `bin/`, `stacks/backup/`, `ansible/roles/backup/`
 - [ ] T8c Wizard backup step: destinations (USB, S3-compatible, SFTP, rclone/Google Drive), test upload, restic password screen — AC-30, AC-31 — `bin/setup-wizard`
 - [ ] T8d `homeserver restore` — AC-32 — `bin/homeserver`
-- [ ] T9 Test in a VM (QEMU/UTM) for both 24.04 and 26.04: build ISO, install offline, wizard (DHCP + static + wrong IP rollback), check every AC; run `homeserver apply` twice → `changed=0`; back up to MinIO (local S3) + a folder, wipe VM, restore, check app data and DBs — all ACs
+- [ ] T9 Test in a VM (QEMU/UTM) for both 24.04 and 26.04 — the on-device check for T2–T8d: build ISO, install offline, wizard (DHCP + static + wrong IP rollback), check every AC; run `homeserver apply` twice → `changed=0`; back up to MinIO (local S3) + a folder, wipe VM, restore, check app data and DBs — all ACs
 - [ ] T10 Test on the real laptop: lid closed 30 min, reboot, tunnel back; real backup to USB disk + Google Drive and restore of one app — AC-4, AC-5, AC-7, AC-30, AC-32
 
 - [ ] T11 `bootstrap.sh` (adopt) — AC-12 — `bootstrap.sh`
@@ -74,3 +74,17 @@ approved: 2026-11-24
 - Not verified yet (needs root on a real install, T9): apt repos for Docker/Cloudflare on 24.04 and 26.04,
   ufw enable over SSH, logind restart, grub update, battery tmpfiles, cloudflared connecting with a real token,
   and a second `homeserver apply` reporting changed=0 (AC-10).
+
+### 2026-11-24 — T8
+- Checked current upstream setup before writing stacks: Beszel same-host hub + agent need the hub's KEY and a
+  (universal) TOKEN → agent is its own stack, started once both secrets are set; Uptime Kuma recommends tag `2`;
+  Homepage ≥ 1.0 requires `HOMEPAGE_ALLOWED_HOSTS` → asked in the wizard (added to `secrets.env.example`).
+- `python3 -B -m unittest discover -s tests` → 22 tests OK. New `tests/test_stacks.py`: every published port is
+  `127.0.0.1:` (AC-8), only `beszel-agent` uses host networking and publishes nothing, every service has
+  `restart: unless-stopped` + `container_name`, every `${VAR}` in a compose file is written to that stack's
+  `.env`, and every `stacks_env` key is in `secrets.env.example`. The secrets-screen test was updated for the 3 new keys.
+- `ansible-playbook --syntax-check` → ok; `ansible-lint --offline` → passed, profile `production`.
+- Scratch playbook rendering the role's templates: `.env` values single-quoted; Beszel agent added only when key
+  and token are both set; `notify.env` has `WATCHTOWER_NOTIFICATION_URL` only when `NOTIFY_URL` is set (`&` kept).
+- Not verified yet (needs Docker, T9): `docker compose config`/`up` for each stack, images pulling on amd64,
+  Homepage seeing containers, Watchtower schedule and notification, data-disk mount.

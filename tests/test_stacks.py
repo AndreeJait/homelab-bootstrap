@@ -1,0 +1,61 @@
+"""Rules every default stack must follow. Run: python3 -B -m unittest discover -s tests"""
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent
+STACKS = sorted(p.parent for p in (REPO / "stacks").glob("*/compose.yaml"))
+STACKS_DEFAULTS = yaml.safe_load((REPO / "ansible/roles/stacks/defaults/main.yml").read_text())
+ALWAYS_IN_ENV = {"TZ", "HOMESERVER_DATA"}
+
+
+def services(stack):
+    return yaml.safe_load((stack / "compose.yaml").read_text())["services"]
+
+
+class StackRules(unittest.TestCase):
+    def test_every_enabled_stack_exists(self):
+        names = {s.name for s in STACKS}
+        for name in STACKS_DEFAULTS["stacks_enabled"] + list(STACKS_DEFAULTS["stacks_env"]):
+            self.assertIn(name, names)
+
+    def test_published_ports_bind_to_localhost_only(self):
+        # Docker-published ports skip ufw, so anything not on 127.0.0.1 would be open to the LAN (AC-8).
+        for stack in STACKS:
+            for name, service in services(stack).items():
+                for port in service.get("ports", []):
+                    with self.subTest(stack=stack.name, service=name, port=port):
+                        self.assertTrue(str(port).startswith("127.0.0.1:"))
+
+    def test_only_the_beszel_agent_uses_host_networking(self):
+        for stack in STACKS:
+            for name, service in services(stack).items():
+                if service.get("network_mode") == "host":
+                    self.assertEqual(name, "beszel-agent")
+                    self.assertNotIn("ports", service)
+
+    def test_containers_restart_and_have_fixed_names(self):
+        for stack in STACKS:
+            for name, service in services(stack).items():
+                with self.subTest(stack=stack.name, service=name):
+                    self.assertEqual(service.get("restart"), "unless-stopped")
+                    self.assertEqual(service.get("container_name"), name)
+
+    def test_every_compose_variable_is_written_to_the_stack_env(self):
+        for stack in STACKS:
+            used = set(re.findall(r"\$\{(\w+)\}", (stack / "compose.yaml").read_text()))
+            provided = ALWAYS_IN_ENV | set(STACKS_DEFAULTS["stacks_env"].get(stack.name, []))
+            with self.subTest(stack=stack.name):
+                self.assertEqual(used - provided, set())
+
+    def test_stack_env_keys_are_asked_by_the_wizard(self):
+        example = (REPO / "secrets.env.example").read_text()
+        for keys in STACKS_DEFAULTS["stacks_env"].values():
+            for key in keys:
+                self.assertRegex(example, rf"(?m)^{key}=")
+
+
+if __name__ == "__main__":
+    unittest.main()

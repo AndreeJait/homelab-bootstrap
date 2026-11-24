@@ -1,0 +1,16 @@
+# Start page linking everything (Homepage). Its config lives in data/homepage and is yours to edit:
+# it is seeded once from config-seed/ and never overwritten.
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:latest
+    container_name: homepage
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:3000:3000
+    volumes:
+      - ${HOMESERVER_DATA}/homepage:/app/config
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      TZ: ${TZ}
+      # Hostname(s) you open the dashboard at through Cloudflare, e.g. home.example.com.
+      HOMEPAGE_ALLOWED_HOSTS: ${HOMEPAGE_ALLOWED_HOSTS}

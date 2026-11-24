@@ -130,7 +130,9 @@ class DataCandidateTests(unittest.TestCase):
 class SecretsTests(unittest.TestCase):
     def test_parses_keys_with_their_help_from_the_real_example(self):
         keys = dict(wizard.parse_secrets_example((REPO / "secrets.env.example").read_text()))
-        self.assertEqual(list(keys), ["CF_TUNNEL_TOKEN", "NOTIFY_URL", "RESTIC_PASSWORD", "WIFI_PASSPHRASE"])
+        self.assertEqual(list(keys), ["CF_TUNNEL_TOKEN", "NOTIFY_URL", "RESTIC_PASSWORD", "WIFI_PASSPHRASE",
+                                      "HOMEPAGE_ALLOWED_HOSTS", "BESZEL_KEY", "BESZEL_TOKEN"])
+        self.assertIn("universal token", keys["BESZEL_TOKEN"])
         self.assertIn("install token", keys["CF_TUNNEL_TOKEN"])
         self.assertNotIn("Never commit", keys["CF_TUNNEL_TOKEN"])
 
@@ -171,9 +173,10 @@ class FakeUI:
 
 class AskSecretsTests(unittest.TestCase):
     def test_typed_values_empty_keeps_current_and_bad_token_can_be_refused(self):
-        ui = FakeUI(["type", "not-a-token", False, ""])
+        ui = FakeUI(["type", "not-a-token", False, "", "home.example.com", "", ""])
         result = wizard.ask_secrets(ui, {"CF_TUNNEL_TOKEN": "eyJold", "NOTIFY_URL": "discord://x"})
-        self.assertEqual(result, {"CF_TUNNEL_TOKEN": "eyJold", "NOTIFY_URL": "discord://x"})
+        self.assertEqual(result, {"CF_TUNNEL_TOKEN": "eyJold", "NOTIFY_URL": "discord://x",
+                                  "HOMEPAGE_ALLOWED_HOSTS": "home.example.com", "BESZEL_KEY": "", "BESZEL_TOKEN": ""})
         self.assertNotIn("RESTIC_PASSWORD", " ".join(ui.prompts))
 
 

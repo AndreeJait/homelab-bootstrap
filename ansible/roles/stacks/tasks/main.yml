@@ -1,0 +1,59 @@
+- name: Choose the stacks to run
+  ansible.builtin.set_fact:
+    stacks_active: "{{ stacks_enabled + (['monitoring-agent'] if beszel_ready else []) }}"
+  vars:
+    beszel_ready: "{{ (base_secrets.BESZEL_KEY | default('') | length > 0) and (base_secrets.BESZEL_TOKEN | default('') | length > 0) }}"
+
+- name: Explain how to start the Beszel agent
+  ansible.builtin.debug:
+    msg: >-
+      The Beszel agent starts once BESZEL_KEY and BESZEL_TOKEN are set: open Beszel, Settings →
+      Tokens & Fingerprints, then run `sudo homeserver setup secrets`.
+  when: "'monitoring-agent' not in stacks_active"
+
+# .env values are single-quoted so compose takes them literally.
+- name: Check secrets can be written to .env files
+  ansible.builtin.assert:
+    that: base_secrets.values() | select('search', "'") | list | length == 0
+    fail_msg: A value in /etc/homeserver/secrets.env contains a single quote ('), which compose .env files can't hold.
+
+- name: Copy the stack files
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../stacks/{{ item }}/"
+    dest: "{{ stacks_root }}/{{ item }}/"
+    mode: "0644"
+    directory_mode: "0755"
+  loop: "{{ stacks_active }}"
+
+- name: Write each stack's .env
+  ansible.builtin.template:
+    src: stack.env.j2
+    dest: "{{ stacks_root }}/{{ item }}/.env"
+    mode: "0600"
+  loop: "{{ stacks_active }}"
+  no_log: true
+
+- name: Write Watchtower's notification setting
+  ansible.builtin.template:
+    src: notify.env.j2
+    dest: "{{ stacks_root }}/updates/notify.env"
+    mode: "0600"
+  when: "'updates' in stacks_active"
+  no_log: true
+
+- name: Seed the dashboard config once (yours to edit afterwards)
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../stacks/dashboard/config-seed/"
+    dest: "{{ stacks_data }}/homepage/"
+    force: false
+    mode: "0644"
+  when: "'dashboard' in stacks_active"
+
+- name: Start or update the stacks
+  ansible.builtin.command:
+    cmd: docker compose up -d --remove-orphans --quiet-pull
+    chdir: "{{ stacks_root }}/{{ item }}"
+  loop: "{{ stacks_active }}"
+  register: stacks_up
+  # compose prints "Running" for containers it left alone.
+  changed_when: stacks_up.stderr is search('Created|Recreated|Started|Removed')

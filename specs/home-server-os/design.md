@@ -199,21 +199,31 @@ Changed when porting:
 ### Folders (AC-9)
 ```
 /srv/homeserver/
-├── stacks/<name>/        # compose files (managed by Ansible, don't hand-edit)
-├── data/<name>/          # persistent volumes (bind mounts)
-└── backups/              # local restic repo / staging
+├── stacks/<name>/        # default stacks: compose.yaml + .env (0600), managed by Ansible, don't hand-edit
+├── user-stacks/<name>/   # your own apps, managed in Dockge; Ansible never touches them
+├── data/<app>/           # bind mounts; the data disk is mounted here if one was chosen (AC-24)
+└── backups/              # DB dumps (T8b)
 ```
-Exact list confirmed by Q5.
+- `folders` role mounts the chosen data disk by UUID with `nofail,x-systemd.device-timeout=10s`
+  (`ansible.posix.mount`, added to `requirements.yml`), so a missing disk never blocks boot.
+- `stacks` role: copies `stacks/<name>/` from the repo, writes `.env` (single-quoted values: `TZ`,
+  `HOMESERVER_DATA` and the stack's keys from `stacks_env`, refusing secrets that contain `'`), then
+  `docker compose up -d --remove-orphans` per stack (changed only when compose created/recreated/started/removed
+  something). Enabled stacks: `stacks_enabled` in role defaults.
 
 ### Default app stacks (AC-9) — recommended
+
+All published ports bind to `127.0.0.1` (a unit test enforces it): Beszel 8090, Uptime Kuma 3001,
+Dozzle 8081, Homepage 3000, Dockge 5001. Point Cloudflare Tunnel public hostnames at `http://localhost:<port>`.
 
 | Stack | App | Why |
 | --- | --- | --- |
 | monitoring | **Beszel** | Light CPU/RAM/disk/temp + per-container history; a few MB of RAM. Netdata is the heavier alternative. |
-| monitoring | **Uptime Kuma** | Checks your sites/tunnel hostnames, notifies Telegram/Discord when down. |
+| monitoring | **Uptime Kuma** (`:2`) | Checks your sites/tunnel hostnames, notifies Telegram/Discord when down. |
+| monitoring-agent | **Beszel agent** | Host network, talks to the hub over a unix socket. Needs the hub's key + universal token, which only exist after the hub's first start: set `BESZEL_KEY`/`BESZEL_TOKEN` with `homeserver setup secrets`, and the stack is added on the next apply. In Beszel, add the system with host `/beszel_socket/beszel.sock`. |
 | logs | **Dozzle** | Live container logs in the browser, no database. |
-| dashboard | **Homepage** | One start page with links + live widgets for everything above. |
-| manage | **Dockge** | Edit/restart compose stacks from a web UI (lighter than Portainer, keeps plain compose files). |
+| dashboard | **Homepage** | One start page with container status + resource widgets. Needs `HOMEPAGE_ALLOWED_HOSTS` (asked in the wizard) to be opened via the tunnel hostname. Config in `data/homepage`, seeded once from `config-seed/` and then yours. |
+| manage | **Dockge** | Web UI for your own compose apps in `user-stacks/` (kept separate so `homeserver apply` never overwrites your edits). |
 | updates | **Watchtower (maintained fork `nickfedor/watchtower`)** | Auto-updates containers nightly (AC-26): `WATCHTOWER_SCHEDULE` at 03:00 Asia/Jakarta, `WATCHTOWER_CLEANUP=true`, notifications to `NOTIFY_URL` (shoutrrr: Telegram/Discord/...). Containers opt out with label `com.centurylinklabs.watchtower.enable=false`; database containers in the default stacks carry it. The original containrrr/watchtower was archived in Dec 2025 and doesn't work with Docker Engine 29+. |
 | backup | **Backrest** | Web UI for restic; nightly encrypted backups to the destinations chosen in setup (see Backups). |
 

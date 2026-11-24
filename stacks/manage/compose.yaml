@@ -1,0 +1,16 @@
+# Web UI for your own compose apps (Dockge). It manages /srv/homeserver/user-stacks only:
+# the default stacks are managed by this repo and would be overwritten by `homeserver apply`.
+services:
+  dockge:
+    image: louislam/dockge:1
+    container_name: dockge
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:5001:5001
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOMESERVER_DATA}/dockge:/app/data
+      # Same path inside and outside: Dockge passes it to docker compose.
+      - /srv/homeserver/user-stacks:/srv/homeserver/user-stacks
+    environment:
+      DOCKGE_STACKS_DIR: /srv/homeserver/user-stacks

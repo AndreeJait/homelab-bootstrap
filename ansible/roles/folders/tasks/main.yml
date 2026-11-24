@@ -1,0 +1,23 @@
+# `data` comes from the wizard's answers in /etc/homeserver/host.yml (AC-24).
+- name: Mount the data disk
+  ansible.posix.mount:
+    path: "{{ folders_root }}/data"
+    src: "UUID={{ data.device_uuid }}"
+    fstype: "{{ data.fstype }}"
+    # nofail: a missing data disk must not stop the server from booting.
+    opts: defaults,nofail,x-systemd.device-timeout=10s
+    state: mounted
+  when: (data | default({})).device_uuid | default('') | length > 0
+
+- name: Create the home server folders
+  ansible.builtin.file:
+    path: "{{ folders_root }}/{{ item.name }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { name: stacks, mode: "0755" }        # managed by this repo
+    - { name: user-stacks, mode: "0755" }   # yours, managed in Dockge
+    - { name: data, mode: "0755" }
+    - { name: backups, mode: "0750" }

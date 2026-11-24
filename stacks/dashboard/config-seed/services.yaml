@@ -1,0 +1,22 @@
+# Add `href: https://<your Cloudflare hostname>` to each app to make it clickable.
+- Server:
+    - Beszel:
+        description: CPU, memory, disk and container history
+        server: local
+        container: beszel
+    - Uptime Kuma:
+        description: Uptime checks and alerts
+        server: local
+        container: uptime-kuma
+    - Dozzle:
+        description: Container logs
+        server: local
+        container: dozzle
+    - Dockge:
+        description: Your own Docker apps
+        server: local
+        container: dockge
+    - Watchtower:
+        description: Nightly container updates
+        server: local
+        container: watchtower

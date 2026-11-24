@@ -10,3 +10,5 @@
     - firewall     # T6: ufw (AC-8)
     - docker       # T6: Docker Engine (AC-6)
     - cloudflared  # T7: Cloudflare Tunnel (AC-7)
+    - folders      # T8: data disk mount, /srv/homeserver folders (AC-9, AC-24)
+    - stacks       # T8: default apps (AC-9, AC-26)
