@@ -6,9 +6,9 @@ approved: 2026-11-24
 
 # Home Server OS — Tasks
 
-- [ ] T1 Repo skeleton, `.gitignore`, `secrets.env.example`, pre-commit hook — AC-11, AC-23 — `.gitignore`, `.githooks/`
-- [ ] T2 `autoinstall/user-data.tmpl` with storage confirmation + late-commands — AC-1, AC-2 — `autoinstall/`
-- [ ] T3 `scripts/build-iso.sh` (Docker + xorriso, checksum verify, `--release`, `--yes-wipe`, repo on ISO, refuse secrets) — AC-1, AC-2 — `scripts/`
+- [x] T1 Repo skeleton, `.gitignore`, `secrets.env.example`, pre-commit hook — AC-11, AC-23 — `.gitignore`, `.githooks/`
+- [ ] T2 `autoinstall/autoinstall.yaml.tmpl` with storage confirmation + late-commands (written; boot test in T9) — AC-1, AC-2 — `autoinstall/`
+- [ ] T3 `scripts/build-iso.sh` (Docker + xorriso, checksum verify, `--release`, `--yes-wipe`, repo on ISO, refuse secrets) — AC-1, AC-2 — `scripts/` (written; real ISO build needs T4, verified in T9)
 - [ ] T4 `bin/homeserver` + `homeserver-firstboot.service` — AC-3, AC-10 — `bin/`, `ansible/roles/base/`
 - [ ] T4b Setup wizard: network (interfaces, DHCP/static recommendation, Wi-Fi scan), data disk, secrets, `host.yml` — AC-22 – AC-25 — `bin/setup-wizard`
 - [ ] T5 Roles `base`, `network`, `power` — AC-4, AC-5 — `ansible/roles/{base,network,power}/`
@@ -29,3 +29,19 @@ approved: 2026-11-24
 ## Verification log
 
 (record commands + results per task here)
+
+### 2026-11-24 — T1, T2, T3 (first pass)
+- `shellcheck scripts/build-iso.sh .githooks/pre-commit` → no findings.
+- Sourced `scripts/build-iso.sh` and ran its functions in a scratch copy of the repo:
+  - `load_config`: valid conf passes; `SERVER_HOSTNAME=Bad_Host` and an SSH key containing `"`/`|` are rejected.
+  - `check_repo_ready`: fails with "bin/homeserver is missing" (expected until T4). `--release 22.04` rejected.
+  - `render_autoinstall`: output parses as YAML (PyYAML); identity, key, `interactive-sections: [storage]`,
+    4 late-commands. With `--yes-wipe`: `interactive-sections` gone, storage layout kept.
+  - `patch_grub`: `linux /casper/vmlinuz  ---` and `/casper/hwe-vmlinuz` lines get `autoinstall`; a grub.cfg
+    without a casper kernel line fails.
+  - `stage_repo`: clean repo staged, `iso.conf` excluded; refused with a 40-char tunnel token, a
+    `BEGIN OPENSSH PRIVATE KEY` file, or `x/secrets.env`. (First run found `design.md` mentioning the token
+    prefix; pattern tightened to prefix + 20 token chars.)
+- Pre-commit hook in a scratch git repo: blocks `secrets.env` and a staged token; allows
+  `secrets.env.example` and the patterns file.
+- Not yet verified: ISO download, xorriso repack and an actual Subiquity install (needs T4, then T9).

@@ -1,0 +1,32 @@
+# Rendered by scripts/build-iso.sh into /autoinstall.yaml at the root of the ISO.
+# Subiquity (Ubuntu Server 24.04 and later) reads it from there. Spec: AC-1, AC-2.
+autoinstall:
+  version: 1
+  # BEGIN interactive-storage (removed by build-iso.sh --yes-wipe)
+  interactive-sections:
+    - storage
+  # END interactive-storage
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  timezone: Asia/Jakarta
+  identity:
+    hostname: @SERVER_HOSTNAME@
+    username: @ADMIN_USER@
+    password: "@PASSWORD_HASH@"
+  ssh:
+    install-server: true
+    allow-pw: false
+    authorized-keys:
+      - "@SSH_PUBKEY@"
+  storage:
+    layout:
+      name: lvm
+      sizing-policy: all
+  # No extra packages here: git and ansible are installed at first boot, after the wizard
+  # has set up the network, so the install also works on a laptop that is offline.
+  late-commands:
+    - cp -a /cdrom/homeserver /target/opt/homeserver
+    - cp /target/opt/homeserver/system/homeserver-firstboot.service /target/etc/systemd/system/
+    - curtin in-target -- systemctl enable homeserver-firstboot.service
+    - curtin in-target -- ln -s /opt/homeserver/bin/homeserver /usr/local/bin/homeserver

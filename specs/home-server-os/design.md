@@ -35,7 +35,11 @@ Option B feels like "my own OS" — boot USB, walk away, get your server — whi
 ```
 home-server-os/
 ├── autoinstall/
-│   └── user-data.tmpl        # Subiquity autoinstall; rendered by build-iso.sh
+│   └── autoinstall.yaml.tmpl # Subiquity autoinstall; rendered by build-iso.sh to /autoinstall.yaml
+├── system/
+│   └── homeserver-firstboot.service
+├── iso.conf.example          # hostname, admin user, SSH public key (iso.conf is gitignored)
+├── .githooks/                # pre-commit + secret-patterns (shared with build-iso.sh)
 ├── scripts/
 │   └── build-iso.sh          # runs xorriso in a Docker container (works on macOS)
 ├── bin/
@@ -67,16 +71,23 @@ home-server-os/
 ## Component design
 
 ### Install (AC-1, AC-2)
-- `autoinstall/user-data.tmpl`: identity (hostname, user, hashed password), `ssh.authorized-keys`
-  (public key only, not a secret), `timezone: Asia/Jakarta`, packages `git ansible-core wpasupplicant whiptail`,
-  storage layout `lvm`. `ssh.allow-pw: false`.
+- `autoinstall/autoinstall.yaml.tmpl` → `/autoinstall.yaml` at the ISO root (Subiquity 24.04+ reads it
+  from the install media): identity (hostname, user, SHA-512 password hash asked at build time),
+  `ssh.authorized-keys` (public key only), `timezone: Asia/Jakarta`, storage layout `lvm`, `ssh.allow-pw: false`.
+  Values come from `iso.conf` and are validated before being substituted.
+- No `packages:` list: git and ansible-core are installed by first boot after the wizard has set up the
+  network, so installing on an offline (Wi-Fi-only) laptop can't fail on packages missing from the ISO.
 - `interactive-sections: [storage]` by default so the disk is confirmed on screen (AC-2);
   `build-iso.sh --yes-wipe` drops it for fully hands-off installs.
-- `late-commands` copy the repo from the ISO (`/cdrom/homeserver/`) to `/target/opt/homeserver`
-  (works offline, e.g. Wi-Fi-only laptops) and enable `homeserver-firstboot.service`.
-- `build-iso.sh --release 24.04|26.04`: downloads/verifies that release's stock ISO (SHA256SUMS),
-  adds `autoinstall` to the GRUB kernel line, adds `/nocloud/user-data` and a copy of the repo,
-  repacks with xorriso. Refuses to build if a `secrets.env` would be included.
+- `late-commands` copy the repo from the ISO (`/cdrom/homeserver/`) to `/target/opt/homeserver`,
+  install and enable `system/homeserver-firstboot.service`, and link `/usr/local/bin/homeserver`.
+  The copy has no `.git`, so the first `homeserver apply` turns it into a clone of the repo remote (T4).
+- `build-iso.sh --release 24.04|26.04`: downloads that release's current point ISO and checks it against
+  `SHA256SUMS`, adds `autoinstall` to every `/casper/*vmlinuz` GRUB line, maps `/autoinstall.yaml`,
+  the patched `grub.cfg` and a copy of the repo into the image (`xorriso ... -boot_image any replay`,
+  keeping BIOS + UEFI boot). Refuses to build if the staged repo has a `secrets.env` or text matching
+  `.githooks/secret-patterns`. Runs itself in `ubuntu:24.04` via Docker when xorriso isn't installed (macOS).
+  Refuses to build until `bin/homeserver` and the first-boot unit exist (T4).
 - The playbook reads `ansible_distribution_version` and supports both releases; release-specific
   differences live in `roles/*/vars/<version>.yml`. Runs inside
   `docker run ubuntu` so it works from the Mac.

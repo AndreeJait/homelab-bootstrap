@@ -5,7 +5,7 @@ This repository uses SpecAnchor. **Use the `specanchor` skill for every task her
 
 - Map: `.specanchor/map.md` (refresh: `specanchor scan`)
 - Code style and check commands: `.specanchor/style.md`
-- Feature specs: `../specs/home-server-os` (`specanchor spec list`)
+- Feature specs: `specs` (`specanchor spec list`)
 - Write code like the files around it: smallest correct change, no one-use helpers, comments say why, tests for each behaviour change, run the checks, re-read the diff.
 
 Do not edit this block by hand; run `specanchor sync`.

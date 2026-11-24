@@ -1,0 +1,7 @@
+# Copy to iso.conf (gitignored) and edit before running scripts/build-iso.sh.
+# Nothing here is secret: the admin password is asked when you build, and only its hash goes on the ISO.
+
+SERVER_HOSTNAME=homeserver
+ADMIN_USER=andree
+# Your Mac's public key: cat ~/.ssh/id_ed25519.pub
+SSH_PUBKEY="ssh-ed25519 AAAA... you@mac"

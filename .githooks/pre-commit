@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Blocks commits that would put secrets in git (AC-11).
+# Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+
+patterns="$(git rev-parse --show-toplevel)/.githooks/secret-patterns"
+
+if git diff --cached --name-only --diff-filter=ACMR | grep -qxE '(.*/)?secrets\.env'; then
+  echo "pre-commit: secrets.env must never be committed." >&2
+  exit 1
+fi
+
+# The patterns file itself matches its own patterns, so it is left out.
+if git diff --cached -U0 --diff-filter=ACMR -- . ':(exclude).githooks/secret-patterns' \
+  | grep '^+' | grep -qEf "$patterns"; then
+  echo "pre-commit: staged changes contain what looks like a Cloudflare tunnel token or a private key." >&2
+  exit 1
+fi
