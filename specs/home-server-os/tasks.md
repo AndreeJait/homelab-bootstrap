@@ -181,3 +181,11 @@ approved: 2026-11-24
 - `python3 -B -m unittest discover -s tests` → 52 OK (`test_stacks`: gate routes exactly the 6 web apps to real
   containers, nothing else is routed, `basic_auth` present; secrets order now includes GATE_USER/GATE_PASSWORD).
   ansible-lint `production`, syntax-check ok.
+- 2026-11-25, real server (T10, part): `busctl get-property … HandleLidSwitch HandleLidSwitchExternalPower
+  HandleLidSwitchDocked` → `ignore` ×3; `systemctl is-enabled sleep.target suspend.target hibernate.target` → `masked` ×3.
+  logind journal during a lid test: `Lid closed.` / `Lid opened.` ×2, then `Lid closed.` at 06:58:56 and a new SSH
+  session accepted at 06:59:55 with the lid still closed; no suspend lines. Short test (~1 min) passed.
+  Still to do for T10: lid closed 30 min, reboot, tunnel back, real backup + restore.
+- 2026-11-25, real server: Dozzle's setup screen warned "/data is not mounted" (users/settings would be lost on
+  recreate). `stacks/logs` now mounts `${HOMESERVER_DATA}/dozzle:/data` (also backed up nightly). Docker socket
+  stays read-only, so Dozzle's container actions/shell stay off. Tests: 52 OK.
