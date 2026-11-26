@@ -52,7 +52,10 @@ services:
       KOMODO_INIT_ADMIN_USERNAME: ${KOMODO_ADMIN_USERNAME}
       KOMODO_INIT_ADMIN_PASSWORD: ${KOMODO_ADMIN_PASSWORD}
       KOMODO_FIRST_SERVER_NAME: ${SERVER_NAME}
-      KOMODO_DISABLE_USER_REGISTRATION: "true"
+      # Nobody can sign up with a password. Pocket ID sign-ins may create a user, but Komodo leaves it
+      # disabled until an admin enables it (enable_new_users stays off).
+      KOMODO_DISABLE_LOCAL_USER_REGISTRATION: "true"
+      KOMODO_DISABLE_OIDC_USER_REGISTRATION: "false"
       KOMODO_JWT_SECRET: ${KOMODO_JWT_SECRET}
       KOMODO_WEBHOOK_SECRET: ${KOMODO_WEBHOOK_SECRET}
       # Single sign-on with Pocket ID, on once its client ID is set (AC-35).
