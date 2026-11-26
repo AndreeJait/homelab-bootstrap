@@ -1,35 +1,38 @@
 - name: Choose the stacks to run
   ansible.builtin.set_fact:
-    stacks_active: "{{ stacks_enabled + (['tunnel'] if tunnel_ready else []) + (['gate'] if gate_ready else [])
-                       + (['monitoring-agent'] if beszel_ready else []) }}"
+    stacks_active: "{{ stacks_enabled + (['tunnel'] if tunnel_ready else []) + (['komodo'] if komodo_ready else [])
+                       + (['pocket-id'] if pocket_id_ready else []) }}"
   vars:
     tunnel_ready: "{{ base_secrets.CF_TUNNEL_TOKEN | default('') | length > 0 }}"
-    gate_ready: "{{ (base_secrets.GATE_USER | default('') | length > 0) and (base_secrets.GATE_PASSWORD | default('') | length > 0) }}"
-    beszel_ready: "{{ (base_secrets.BESZEL_KEY | default('') | length > 0) and (base_secrets.BESZEL_TOKEN | default('') | length > 0) }}"
+    # Komodo is set up with user registration off, so without a first admin nobody could ever log in.
+    komodo_ready: "{{ (base_secrets.KOMODO_ADMIN_USERNAME | default('') | length > 0)
+                      and (base_secrets.KOMODO_ADMIN_PASSWORD | default('') | length > 0) }}"
+    pocket_id_ready: "{{ base_secrets.POCKET_ID_URL | default('') | length > 0 }}"
 
-# Without the gate the apps can't be reached through the tunnel at all, which is the safe way round.
-- name: Explain how to start the password gate
+- name: Explain what isn't started yet
   ansible.builtin.debug:
-    msg: GATE_USER or GATE_PASSWORD is empty, so the password gate (and every app behind it) isn't reachable. Set them with `sudo homeserver setup secrets`.
-  when: "'gate' not in stacks_active"
-
-- name: Explain how to start the Cloudflare Tunnel
-  ansible.builtin.debug:
-    msg: CF_TUNNEL_TOKEN is empty, so the Cloudflare Tunnel isn't started. Add it with `sudo homeserver setup secrets`.
-  when: "'tunnel' not in stacks_active"
-
-- name: Explain how to start the Beszel agent
-  ansible.builtin.debug:
-    msg: >-
-      The Beszel agent starts once BESZEL_KEY and BESZEL_TOKEN are set: open Beszel, Settings →
-      Tokens & Fingerprints, then run `sudo homeserver setup secrets`.
-  when: "'monitoring-agent' not in stacks_active"
+    msg: "{{ item.msg }}"
+  loop:
+    - { stack: tunnel, msg: "CF_TUNNEL_TOKEN is empty, so the Cloudflare Tunnel isn't started. Add it with `sudo homeserver setup secrets`." }
+    - { stack: komodo, msg: "KOMODO_ADMIN_USERNAME or KOMODO_ADMIN_PASSWORD is empty, so Komodo isn't started. Add them with `sudo homeserver setup secrets`." }
+  when: item.stack not in stacks_active
+  loop_control:
+    label: "{{ item.stack }}"
 
 # .env values are single-quoted so compose takes them literally.
 - name: Check secrets can be written to .env files
   ansible.builtin.assert:
     that: base_secrets.values() | select('search', "'") | list | length == 0
     fail_msg: A value in /etc/homeserver/secrets.env contains a single quote ('), which compose .env files can't hold.
+
+- name: Collect the values the stacks' .env files need
+  ansible.builtin.set_fact:
+    stacks_env_values: "{{ base_secrets | combine({'SERVER_NAME': ansible_hostname, 'KOMODO_URL': komodo_url, 'KOMODO_OIDC_ENABLED': oidc_ready}) }}"
+  vars:
+    komodo_url: "{{ base_secrets.KOMODO_URL | default('', true) or 'http://localhost:9120' }}"
+    # Lower-case text, as Komodo reads it from the environment.
+    oidc_ready: "{{ ('pocket-id' in stacks_active and base_secrets.KOMODO_OIDC_CLIENT_ID | default('') | length > 0) | string | lower }}"
+  no_log: true
 
 # Apps publish no ports; they and the tunnel talk on this network by container name (AC-8).
 - name: Read the shared Docker network
@@ -43,38 +46,26 @@
   when: stacks_network.rc != 0
   changed_when: true
 
-# Caddy wants a bcrypt hash. bcrypt salts are random, so the hash is made only when the password changes
-# (tracked by its SHA-256 in /etc/homeserver/gate-hash); otherwise every apply would restart the gate.
-- name: Read the saved gate password hash
-  ansible.builtin.slurp:
-    src: /etc/homeserver/gate-hash
-  register: stacks_gate_saved
-  failed_when: false
-  when: "'gate' in stacks_active"
+# Apps that were removed from this repo, or whose settings were emptied, are stopped. Their data stays in
+# /srv/homeserver/data (remove it with `sudo homeserver clean`).
+- name: Find stacks that are no longer used
+  ansible.builtin.find:
+    paths: "{{ stacks_root }}"
+    file_type: directory
+  register: stacks_present
 
-- name: Compare the gate password with the saved hash
-  ansible.builtin.set_fact:
-    stacks_gate_fingerprint: "{{ base_secrets.GATE_PASSWORD | hash('sha256') }}"
-    stacks_gate_saved_parts: "{{ (stacks_gate_saved.content | default('') | b64decode).split() }}"
-  when: "'gate' in stacks_active"
-  no_log: true
-
-- name: Hash the new gate password
+- name: Stop stacks that are no longer used
   ansible.builtin.command:
-    argv: [docker, run, --rm, "caddy:2", caddy, hash-password, --plaintext, "{{ base_secrets.GATE_PASSWORD }}"]
-  register: stacks_gate_new_hash
-  when: "'gate' in stacks_active and (stacks_gate_saved_parts | length != 2 or stacks_gate_saved_parts[0] != stacks_gate_fingerprint)"
+    cmd: docker compose down --remove-orphans
+    chdir: "{{ item }}"
+  loop: "{{ stacks_present.files | map(attribute='path') | reject('search', '/(' ~ (stacks_active | join('|')) ~ ')$') }}"
   changed_when: true
-  no_log: true
-  notify: Save the gate password hash
 
-- name: Collect the values the stacks' .env files need
-  ansible.builtin.set_fact:
-    stacks_env_values: "{{ base_secrets | combine({'GATE_PASSWORD_HASH': gate_hash}) }}"
-  vars:
-    gate_hash: "{{ (stacks_gate_new_hash.stdout | trim) if stacks_gate_new_hash is changed
-                   else (stacks_gate_saved_parts[1] if (stacks_gate_saved_parts | default([]) | length == 2) else '') }}"
-  no_log: true
+- name: Remove the files of stacks that are no longer used
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ stacks_present.files | map(attribute='path') | reject('search', '/(' ~ (stacks_active | join('|')) ~ ')$') }}"
 
 - name: Copy the stack files
   ansible.builtin.copy:
@@ -91,22 +82,6 @@
     mode: "0600"
   loop: "{{ stacks_active }}"
   no_log: true
-
-- name: Write Watchtower's notification setting
-  ansible.builtin.template:
-    src: notify.env.j2
-    dest: "{{ stacks_root }}/updates/notify.env"
-    mode: "0600"
-  when: "'updates' in stacks_active"
-  no_log: true
-
-- name: Seed the dashboard config once (yours to edit afterwards)
-  ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../stacks/dashboard/config-seed/"
-    dest: "{{ stacks_data }}/homepage/"
-    force: false
-    mode: "0644"
-  when: "'dashboard' in stacks_active"
 
 - name: Start or update the stacks
   ansible.builtin.command:

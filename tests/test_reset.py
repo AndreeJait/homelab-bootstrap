@@ -155,9 +155,9 @@ class RenderPlanTests(unittest.TestCase):
 
     def test_clean_plan_lists_folders_only(self):
         plan = {"mode": "clean", "hostname": "h", "backup_to": "", "folders": [
-            {"path": "/srv/homeserver/user-stacks", "chosen": "clean", "action": "clean", "mount": False, "size": "1M"}]}
+            {"path": "/srv/homeserver/komodo", "chosen": "clean", "action": "clean", "mount": False, "size": "1M"}]}
         text = reset.render_plan(plan)
-        self.assertIn("/srv/homeserver/user-stacks", text)
+        self.assertIn("/srv/homeserver/komodo", text)
         self.assertNotIn("Docker", text)
 
 

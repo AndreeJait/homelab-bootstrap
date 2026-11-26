@@ -37,20 +37,29 @@ class StackRules(unittest.TestCase):
                 for name, service in compose["services"].items():
                     self.assertEqual(service.get("networks"), ["homeserver"], name)
 
-    def test_gate_routes_every_web_app_to_a_real_container(self):
-        caddyfile = (REPO / "stacks/gate/Caddyfile").read_text()
-        routes = dict(re.findall(r"@(\w+) header_regexp Host \^(\w+)\\\.", caddyfile))
-        targets = re.findall(r"handle @(\w+) \{\s*reverse_proxy ([\w-]+):(\d+)", caddyfile)
-        containers = {name: service for stack in STACKS for name, service in services(stack).items()}
-        self.assertEqual(set(routes), {"home", "beszel", "uptime", "logs", "dockge", "backup"})
-        self.assertEqual(set(routes), {matcher for matcher, _, _ in targets})
-        for matcher, container, port in targets:
-            with self.subTest(route=routes[matcher]):
-                self.assertIn(container, containers)
-        # Every app with a web UI is behind the gate; the rest have none.
-        no_web_ui = {"cloudflared", "watchtower", "gate", "beszel-agent"}
-        self.assertEqual({c for _, c, _ in targets}, set(containers) - no_web_ui)
-        self.assertIn("basic_auth", caddyfile)
+    def test_tunnel_targets_in_comments_match_container_names(self):
+        # The tunnel comment lists where Cloudflare hostnames point; each app marks its own target.
+        targets = {}
+        for stack in STACKS:
+            for host, port in re.findall(r"tunnel target: http://([\w-]+):(\d+)", (stack / "compose.yaml").read_text()):
+                targets[host] = port
+                self.assertIn(host, services(stack))
+        self.assertEqual(targets, {"komodo-core": "9120", "nexterm": "6989", "backrest": "9898", "pocket-id": "1411"})
+        tunnel = (REPO / "stacks/tunnel/compose.yaml").read_text()
+        for host, port in targets.items():
+            self.assertIn(f"http://{host}:{port}", tunnel)
+
+    def test_komodo_periphery_root_is_the_same_path_inside_and_out(self):
+        periphery = services(REPO / "stacks/komodo")["komodo-periphery"]
+        root = periphery["environment"]["PERIPHERY_ROOT_DIRECTORY"]
+        self.assertIn(f"{root}:{root}", periphery["volumes"])
+        self.assertEqual(root, "/srv/homeserver/komodo")
+
+    def test_generated_secrets_are_listed_and_never_asked(self):
+        base_defaults = yaml.safe_load((REPO / "ansible/roles/base/defaults/main.yml").read_text())
+        example = (REPO / "secrets.env.example").read_text()
+        for key in base_defaults["base_generated_secrets"]:
+            self.assertRegex(example, rf"(?m)^{key}=$")
 
     def test_containers_restart_and_have_fixed_names(self):
         for stack in STACKS:
@@ -79,7 +88,7 @@ class StackRules(unittest.TestCase):
 
     def test_stack_env_keys_are_asked_by_the_wizard(self):
         example = (REPO / "secrets.env.example").read_text()
-        computed = {"GATE_PASSWORD_HASH"}  # made by the stacks role from GATE_PASSWORD
+        computed = {"SERVER_NAME", "KOMODO_OIDC_ENABLED"}  # derived by the stacks role
         for keys in STACKS_DEFAULTS["stacks_env"].values():
             for key in set(keys) - computed:
                 self.assertRegex(example, rf"(?m)^{key}=")

@@ -1,0 +1,24 @@
+# Nexterm: SSH, VNC and RDP in the browser (spec AC-9). On the homeserver network instead of the host
+# network its docs recommend, so no port opens; that only costs Wake-on-LAN. SSH into this server as
+# host.docker.internal:22 (the firewall allows it from this network).
+services:
+  nexterm:
+    image: nexterm/aio:latest
+    container_name: nexterm
+    restart: unless-stopped
+    networks: [homeserver]   # tunnel target: http://nexterm:6989
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      TZ: ${TZ}
+      # Encrypts saved credentials; generated once into secrets.env. Losing it makes them unreadable.
+      ENCRYPTION_KEY: ${NEXTERM_ENCRYPTION_KEY}
+    volumes:
+      - ${HOMESERVER_DATA}/nexterm:/app/data
+    labels:
+      homeserver.backup.db: sqlite
+      homeserver.backup.db.dir: ${HOMESERVER_DATA}/nexterm
+
+networks:
+  homeserver:
+    external: true

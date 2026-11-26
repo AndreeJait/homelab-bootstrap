@@ -156,35 +156,11 @@ Changed when porting:
   starting the install; `confirm-network` then keeps the settings and runs `homeserver apply` (found on the first
   real server: before this, setup stopped half-done when the session dropped). `netplan try` isn't used because its confirmation has to come from the session that dies.
 
-### Password gate (AC-34)
+### Password gate (AC-34) — removed 2026-11-26
 
-*Added 2026-11-25 (user decision: a password on the server, not only Cloudflare Access).*
-
-```
-browser ─► Cloudflare ─► tunnel container ─► gate (Caddy, :80, basic_auth) ─► homepage:3000 / beszel:8090 / …
-```
-
-- `stacks/gate`: `caddy:2` on the `homeserver` network, `Caddyfile` mounted read-only. Every Cloudflare web
-  hostname points at `http://gate:80`; the gate picks the app from the first label of the hostname
-  (`header_regexp Host ^home\.` etc., so any domain length works; Caddy's `host home.*` only matches one label):
-
-  | Hostname | App |
-  | --- | --- |
-  | `home.<domain>` | `homepage:3000` |
-  | `beszel.<domain>` | `beszel:8090` |
-  | `uptime.<domain>` | `uptime-kuma:3001` |
-  | `logs.<domain>` | `dozzle:8080` |
-  | `dockge.<domain>` | `dockge:5001` |
-  | `backup.<domain>` | `backrest:9898` |
-
-  Anything else gets a 404 page, after the password. SSH (`ssh://host.docker.internal:22`) doesn't go through the
-  gate; it's protected by the SSH key (and optionally Cloudflare Access).
-- `GATE_USER` / `GATE_PASSWORD` in `secrets.env`. Caddy needs a bcrypt hash: the stacks role runs
-  `docker run --rm caddy:2 caddy hash-password --plaintext …` only when the password's SHA-256 differs from the one
-  saved in `/etc/homeserver/gate-hash` (0600, "sha256 bcrypt"), because bcrypt's random salt would otherwise change
-  the `.env` and restart the gate on every apply (AC-10).
-- The gate stack is active only when both values are set; until then the apps simply aren't reachable through the
-  tunnel. Cloudflare Access can still be added in front as a second lock.
+The Caddy basic-auth gate (added 2026-11-25) was removed with the switch to Komodo/Nexterm (user decision):
+those apps have their own logins, plus single sign-on through the optional Pocket ID; Cloudflare Access can
+still be put in front of any hostname. The tunnel points straight at the containers again.
 
 ### Ansible runtime
 - `ansible/ansible.cfg` (via `ANSIBLE_CONFIG`) and `ansible/requirements.yml`: Ubuntu's `ansible-core` has no
@@ -228,12 +204,12 @@ browser ─► Cloudflare ─► tunnel container ─► gate (Caddy, :80, basic
 - `stacks/tunnel`: `cloudflare/cloudflared` with `tunnel --no-autoupdate run`, `TUNNEL_TOKEN` from the stack's
   `.env` (0600), `extra_hosts: host.docker.internal:host-gateway`. Added to the active stacks only when
   `CF_TUNNEL_TOKEN` is set (otherwise a message says how to add it).
-- Tunnel public hostnames in the Zero Trust dashboard all point at the password gate, `http://gate:80` (see
-  Password gate); SSH at `ssh://host.docker.internal:22`. Your own apps in Dockge join `homeserver` and get a route
-  in the gate's Caddyfile.
+- Tunnel public hostnames in the Zero Trust dashboard point at container names: `http://komodo-core:9120`,
+  `http://nexterm:6989`, `http://backrest:9898`, `http://pocket-id:1411` (if installed); SSH at
+  `ssh://host.docker.internal:22`. Apps you add in Komodo join `homeserver` the same way.
 - Trade-offs accepted: SSH through the tunnel now depends on Docker running (LAN SSH and the console don't);
-  the Beszel agent can't use host networking (it must reach the hub by name), so its network-traffic graph shows
-  the container's interface — CPU, memory and disk are still the server's.
+  Nexterm runs on the `homeserver` network rather than the host network its docs recommend, so it loses
+  Wake-on-LAN; it reaches this server as `host.docker.internal`.
 - The host cloudflared role is gone; `homeserver reset` still disables a host `cloudflared.service` left over from
   a hand-made setup.
 
@@ -241,7 +217,7 @@ browser ─► Cloudflare ─► tunnel container ─► gate (Caddy, :80, basic
 ```
 /srv/homeserver/
 ├── stacks/<name>/        # default stacks: compose.yaml + .env (0600), managed by Ansible, don't hand-edit
-├── user-stacks/<name>/   # your own apps, managed in Dockge; Ansible never touches them
+├── komodo/              # Komodo Periphery root: stacks/repos you create in Komodo; Ansible never touches them
 ├── data/<app>/           # bind mounts; the data disk is mounted here if one was chosen (AC-24)
 └── backups/              # DB dumps (T8b)
 ```
@@ -252,22 +228,28 @@ browser ─► Cloudflare ─► tunnel container ─► gate (Caddy, :80, basic
   `docker compose up -d --remove-orphans` per stack (changed only when compose created/recreated/started/removed
   something). Enabled stacks: `stacks_enabled` in role defaults.
 
-### Default app stacks (AC-9) — recommended
+### Default app stacks (AC-9) — changed 2026-11-26
 
-No app publishes a port (a unit test enforces it). All web apps are reached through the password gate (see Password gate).
+*User decision: only these apps.* Monitoring, logs, dashboard and container management now come from Komodo;
+Beszel, Uptime Kuma, Dozzle, Homepage, Dockge, Watchtower and the gate were removed. No app publishes a port
+(unit-tested); each is reached through the tunnel by container name.
 
-| Stack | App | Why |
-| --- | --- | --- |
-| monitoring | **Beszel** | Light CPU/RAM/disk/temp + per-container history; a few MB of RAM. Netdata is the heavier alternative. |
-| monitoring | **Uptime Kuma** (`:2`) | Checks your sites/tunnel hostnames, notifies Telegram/Discord when down. |
-| monitoring-agent | **Beszel agent** | Host network, talks to the hub over a unix socket. Needs the hub's key + universal token, which only exist after the hub's first start: set `BESZEL_KEY`/`BESZEL_TOKEN` with `homeserver setup secrets`, and the stack is added on the next apply. In Beszel, add the system with host `/beszel_socket/beszel.sock`. |
-| logs | **Dozzle** | Live container logs in the browser, no database. |
-| dashboard | **Homepage** | One start page with container status + resource widgets. Needs `HOMEPAGE_ALLOWED_HOSTS` (asked in the wizard) to be opened via the tunnel hostname. Config in `data/homepage`, seeded once from `config-seed/` and then yours. |
-| manage | **Dockge** | Web UI for your own compose apps in `user-stacks/` (kept separate so `homeserver apply` never overwrites your edits). |
-| updates | **Watchtower (maintained fork `nickfedor/watchtower`)** | Auto-updates containers nightly (AC-26): `WATCHTOWER_SCHEDULE` at 03:00 Asia/Jakarta, `WATCHTOWER_CLEANUP=true`, notifications to `NOTIFY_URL` (shoutrrr: Telegram/Discord/...). Containers opt out with label `com.centurylinklabs.watchtower.enable=false`; database containers in the default stacks carry it. The original containrrr/watchtower was archived in Dec 2025 and doesn't work with Docker Engine 29+. |
-| backup | **Backrest** | Web UI to browse/restore the restic backups; the nightly backup itself runs on the host (see Backups). |
+| Stack | App | Tunnel target | Notes |
+| --- | --- | --- | --- |
+| tunnel | **cloudflared** | — | Started once `CF_TUNNEL_TOKEN` is set. |
+| komodo | **Komodo** v2 (Core + Periphery) + **FerretDB** on **postgres-documentdb** | `http://komodo-core:9120` | FerretDB instead of MongoDB: no AVX CPU needed, and the nightly Postgres dump covers it. Periphery connects out to `ws://komodo-core:9120` as the server named after the hostname; Core/Periphery keys in `data/komodo/keys`. Root directory `/srv/homeserver/komodo` (same path inside/outside). User registration off; first admin from `KOMODO_ADMIN_USERNAME`/`_PASSWORD`, so the stack only starts once both are set. OIDC on when Pocket ID is installed and `KOMODO_OIDC_CLIENT_ID` is set (provider = `POCKET_ID_URL`, callback `<KOMODO_URL>/auth/oidc/callback`). |
+| nexterm | **Nexterm** (`nexterm/aio`) | `http://nexterm:6989` | SSH/VNC/RDP in the browser; `ENCRYPTION_KEY` generated once (losing it makes saved credentials unreadable). SQLite in `data/nexterm`. OIDC configured in Nexterm's own settings. |
+| backup | **Backrest** | `http://backrest:9898` | UI only, over the host's restic repositories (see Backups). |
+| pocket-id | **Pocket ID** v2 (optional) | `http://pocket-id:1411` | Passkey-only OIDC provider. Started only when `POCKET_ID_URL` is set; `ENCRYPTION_KEY` generated once; `TRUST_PROXY=true`. SQLite in `data/pocket-id`. |
 
-None publishes a port; all are reached through the tunnel container behind Zero Trust Access.
+- **Generated secrets** (AC-36): `KOMODO_DB_PASSWORD`, `KOMODO_JWT_SECRET`, `KOMODO_WEBHOOK_SECRET`,
+  `NEXTERM_ENCRYPTION_KEY`, `POCKET_ID_ENCRYPTION_KEY` are written to `secrets.env` by the base role (64 hex chars)
+  only when empty, and never asked in the wizard; `secrets.env` is in the nightly backup because a restore needs them.
+- **Retired stacks:** the stacks role stops (`docker compose down`) and deletes the folder of any stack in
+  `/srv/homeserver/stacks` that isn't active any more (removed from the repo, or its setting emptied). App data
+  under `/srv/homeserver/data` is kept; `homeserver clean` removes it.
+- **Updates (AC-26, changed):** no Watchtower. `homeserver update` pulls new images for the base stacks and
+  restarts changed ones; stacks created in Komodo update from Komodo.
 
 ### Re-apply (AC-10)
 `homeserver apply` = install git + ansible-core if missing → `git pull --ff-only` if `/opt/homeserver` is a
@@ -336,7 +318,7 @@ passwords until apply), hostname, `/etc/homeserver/` (answers + secrets), the ne
   | --- | --- |
   | `/srv/homeserver/data` | clean |
   | `/srv/homeserver/stacks` | remove (re-created by apply) |
-  | `/srv/homeserver/user-stacks` | clean |
+  | `/srv/homeserver/komodo` | clean |
   | `/srv/homeserver/backups` | clean (decision Q10) |
   | `/srv/homeserver/backrest`, `/srv/homeserver/restore` | remove |
   | anything else found | remove (a mount point: clean) |
@@ -367,15 +349,15 @@ and Backrest rewrites the file, so Ansible can't own it without fighting it on e
 02:00  homeserver-backup.timer → `homeserver backup`
          1. db-dump: every running container with homeserver.backup.db=… → /srv/homeserver/backups/db/
          2. for each /etc/homeserver/restic/<destination>.env:
-              restic backup --tag nightly data/ user-stacks/ backups/db/ /etc/homeserver/host.yml
+              restic backup --tag nightly data/ komodo/ backups/db/ /etc/homeserver/{host.yml,secrets.env}
               restic forget --tag nightly --keep-daily 7 --keep-weekly 4 --keep-monthly 6 [--prune on Sundays]
          3. "=== backup result ok|failed: <destinations>" in /var/log/homeserver/backup.log,
             last success per destination in /var/lib/homeserver/backup-<name>.ok (shown by `homeserver status`)
-03:00  Watchtower updates containers
 ```
 
 - **Dumps run on the host**, so nothing needs a Docker socket beyond what the host already has.
-  SQLite apps (Uptime Kuma, Beszel) carry `homeserver.backup.db: sqlite` + `homeserver.backup.db.dir`
+  SQLite apps (Nexterm, Pocket ID) carry `homeserver.backup.db: sqlite` + `homeserver.backup.db.dir`; Komodo's
+  Postgres carries `homeserver.backup.db: postgres`. SQLite files matched: `*.db`, `*.sqlite`, `*.sqlite3`
   (a unit test checks the folder is one of the container's mounts); every `*.db` there is copied with SQLite's
   online backup API, which is safe while the app writes. Postgres/MySQL read user/password from the container env.
 - **Destinations** (wizard step "backup", saved in `host.yml`; secrets in `secrets.env`). The `backup` role turns
@@ -398,10 +380,10 @@ and Backrest rewrites the file, so Ansible can't own it without fighting it on e
   at `/mnt/backup` (`rslave`), UI restores land in `/srv/homeserver/restore`. Connect each repository once in its
   UI using `sudo homeserver backup-info`.
 - **Restore** (`homeserver restore [destination]`): pick destination → `restic snapshots` → snapshot (default
-  latest) → type the hostname → stop every compose stack → `restic restore --target / --include data, user-stacks,
+  latest) → type the hostname → stop every compose stack → `restic restore --target / --include data, komodo,
   backups/db` → put SQLite dumps back over the live files (removing stale `-wal`/`-shm`), re-import Postgres/MySQL
   dumps into the started DB container → start the stacks.
-- Not done yet: push notification when a backup fails (NOTIFY_URL is only used by Watchtower so far).
+- Not done yet: push notification when a backup fails (Komodo alerters could do this later).
 
 ### Secrets (AC-11, AC-23)
 - Entered in the wizard at first boot (typed/pasted, or `secrets.env` loaded from a USB stick).

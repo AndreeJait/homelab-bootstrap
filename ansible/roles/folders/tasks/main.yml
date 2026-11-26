@@ -18,6 +18,6 @@
     mode: "{{ item.mode }}"
   loop:
     - { name: stacks, mode: "0755" }        # managed by this repo
-    - { name: user-stacks, mode: "0755" }   # yours, managed in Dockge
+    - { name: komodo, mode: "0755" }        # yours: stacks and repos you create in Komodo
     - { name: data, mode: "0755" }
     - { name: backups, mode: "0750" }

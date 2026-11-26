@@ -1,4 +1,4 @@
-# 02:00 server time (Asia/Jakarta), before Watchtower's 03:00 updates. Persistent: a missed run happens at boot.
+# 02:00 server time (Asia/Jakarta). Persistent: a missed run happens at boot.
 [Unit]
 Description=Nightly home server backup
 

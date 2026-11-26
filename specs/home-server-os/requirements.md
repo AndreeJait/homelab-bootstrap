@@ -67,20 +67,24 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
 - **AC-8 Firewall.** UFW is active: deny incoming by default, allow SSH from the LAN subnet and from the
   `homeserver` Docker network (SSH through the tunnel). No app publishes a port at all: apps are reached only
   by the tunnel container, by container name. *(Changed 2026-11-25: was ports bound to 127.0.0.1.)*
-- **AC-9 Folders & apps.** The folder layout under `/srv/homeserver` exists with correct owners,
-  and the default app stacks are running.
-- **AC-26 Automatic container updates.** Containers update themselves nightly (02:00–05:00 Asia/Jakarta),
-  old images are pruned, and each update is reported to the notification URL if set. A container
-  can opt out with a label; database containers in the default stacks are opted out.
-  Ubuntu security updates install automatically (unattended-upgrades).
+- **AC-9 Folders & apps.** The folder layout under `/srv/homeserver` exists with correct owners, and the default
+  apps are running: cloudflared (tunnel), Komodo (with FerretDB), Nexterm and Backrest, plus Pocket ID when
+  chosen (AC-35). *(Changed 2026-11-26, user decision: replaces Beszel, Uptime Kuma, Dozzle, Homepage, Dockge,
+  Watchtower.)* Stacks that are no longer active are stopped and their files removed on the next apply.
+- **AC-26 Container updates.** `sudo homeserver update` pulls new images for the default apps and restarts the
+  ones that changed; stacks created in Komodo update from Komodo. Ubuntu security updates install automatically
+  (unattended-upgrades). *(Changed 2026-11-26: Watchtower's nightly auto-update was removed with the app switch.)*
 - **AC-10 Idempotent re-apply.** `sudo homeserver apply` pulls the repo and re-applies everything
   using the saved answers (AC-25); a second run in a row reports zero changes.
 - **AC-11 No secrets in git.** A pre-commit check fails if `secrets.env` or a token-looking string is staged.
 
-- **AC-34 Password before any app.** Every web app is reached only through a password gate: the browser asks
-  for `GATE_USER` / `GATE_PASSWORD` (set in `homeserver setup secrets`) before anything loads; a wrong or missing
-  password gets 401. Without a password set, the gate doesn't run and no app is reachable through the tunnel.
-  *(Added 2026-11-25, user decision.)*
+- **AC-34 Password before any app.** *Removed 2026-11-26 (user decision):* Komodo and Nexterm have their own
+  logins and single sign-on via Pocket ID; Cloudflare Access can be added in front of any hostname.
+- **AC-35 Optional single sign-on.** Pocket ID is installed only when `POCKET_ID_URL` is set in the wizard. When
+  it is, and a Komodo OIDC client ID is set, Komodo offers "log in with Pocket ID"; Nexterm's OIDC is set in its UI.
+- **AC-36 Generated app secrets.** The database password, JWT/webhook secrets and the Nexterm and Pocket ID
+  encryption keys are generated once by `homeserver apply`, never asked, never changed afterwards, and included in
+  the encrypted nightly backup (a restore needs them).
 
 ### Backups
 - **AC-28 Backups on by default.** `homeserver-backup.timer` runs `homeserver backup` nightly at 02:00 Asia/Jakarta

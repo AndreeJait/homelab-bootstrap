@@ -54,7 +54,7 @@ SLEEP_TARGETS = ["sleep.target", "suspend.target", "hibernate.target", "hybrid-s
 DEFAULT_ACTIONS = {
     "/srv/homeserver/data": "clean",
     "/srv/homeserver/stacks": "remove",
-    "/srv/homeserver/user-stacks": "clean",
+    "/srv/homeserver/komodo": "clean",
     "/srv/homeserver/backups": "clean",
     "/srv/homeserver/backrest": "remove",
     "/srv/homeserver/restore": "remove",
@@ -380,7 +380,7 @@ def sh(*cmd, check=True):
 
 
 def compose_dirs():
-    return [str(p.parent) for pattern in ("/srv/homeserver/stacks/*/compose.yaml", "/srv/homeserver/user-stacks/*/compose.yaml")
+    return [str(p.parent) for pattern in ("/srv/homeserver/stacks/*/compose.yaml", "/srv/homeserver/komodo/stacks/*/compose.yaml")
             for p in Path("/").glob(pattern.lstrip("/"))]
 
 

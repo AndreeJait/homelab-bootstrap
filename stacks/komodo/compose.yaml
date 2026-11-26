@@ -1,0 +1,87 @@
+# Komodo: manage Docker containers and stacks in the browser (spec AC-9).
+# Core + Periphery agent + FerretDB (MongoDB-compatible, on PostgreSQL, so no AVX CPU needed).
+# Periphery connects out to Core, so nothing listens for it. Started once the Komodo admin is set.
+services:
+  komodo-postgres:
+    image: ghcr.io/ferretdb/postgres-documentdb
+    container_name: komodo-postgres
+    restart: unless-stopped
+    networks: [homeserver]
+    labels:
+      komodo.skip: ""                 # Komodo's "stop all containers" leaves its own database running
+      homeserver.backup.db: postgres  # dumped by the nightly backup (AC-29)
+    environment:
+      POSTGRES_USER: komodo
+      POSTGRES_PASSWORD: ${KOMODO_DB_PASSWORD}
+      POSTGRES_DB: postgres
+    volumes:
+      - ${HOMESERVER_DATA}/komodo/postgres:/var/lib/postgresql/data
+
+  komodo-ferretdb:
+    image: ghcr.io/ferretdb/ferretdb
+    container_name: komodo-ferretdb
+    restart: unless-stopped
+    networks: [homeserver]
+    labels:
+      komodo.skip: ""
+    depends_on: [komodo-postgres]
+    environment:
+      FERRETDB_POSTGRESQL_URL: postgres://komodo:${KOMODO_DB_PASSWORD}@komodo-postgres:5432/postgres
+    volumes:
+      - ${HOMESERVER_DATA}/komodo/ferretdb-state:/state
+
+  komodo-core:
+    image: ghcr.io/moghtech/komodo-core:2
+    container_name: komodo-core
+    init: true
+    restart: unless-stopped
+    networks: [homeserver]   # tunnel target: http://komodo-core:9120
+    depends_on: [komodo-ferretdb]
+    environment:
+      TZ: ${TZ}
+      KOMODO_DATABASE_ADDRESS: komodo-ferretdb:27017
+      KOMODO_DATABASE_USERNAME: komodo
+      KOMODO_DATABASE_PASSWORD: ${KOMODO_DB_PASSWORD}
+      KOMODO_HOST: ${KOMODO_URL}
+      KOMODO_TITLE: Komodo
+      KOMODO_PERIPHERY_PUBLIC_KEY: file:/config/keys/periphery.pub
+      KOMODO_LOCAL_AUTH: "true"
+      # Created on first start only; change the password in Komodo afterwards.
+      KOMODO_INIT_ADMIN_USERNAME: ${KOMODO_ADMIN_USERNAME}
+      KOMODO_INIT_ADMIN_PASSWORD: ${KOMODO_ADMIN_PASSWORD}
+      KOMODO_FIRST_SERVER_NAME: ${SERVER_NAME}
+      KOMODO_DISABLE_USER_REGISTRATION: "true"
+      KOMODO_JWT_SECRET: ${KOMODO_JWT_SECRET}
+      KOMODO_WEBHOOK_SECRET: ${KOMODO_WEBHOOK_SECRET}
+      # Single sign-on with Pocket ID, on once its client ID is set (AC-35).
+      KOMODO_OIDC_ENABLED: ${KOMODO_OIDC_ENABLED}
+      KOMODO_OIDC_PROVIDER: ${POCKET_ID_URL}
+      KOMODO_OIDC_CLIENT_ID: ${KOMODO_OIDC_CLIENT_ID}
+      KOMODO_OIDC_CLIENT_SECRET: ${KOMODO_OIDC_CLIENT_SECRET}
+    volumes:
+      - ${HOMESERVER_DATA}/komodo/keys:/config/keys
+      - ${HOMESERVER_DATA}/komodo/backups:/backups
+
+  komodo-periphery:
+    image: ghcr.io/moghtech/komodo-periphery:2
+    container_name: komodo-periphery
+    init: true
+    restart: unless-stopped
+    networks: [homeserver]
+    depends_on: [komodo-core]
+    environment:
+      PERIPHERY_CORE_ADDRESS: ws://komodo-core:9120
+      PERIPHERY_CONNECT_AS: ${SERVER_NAME}
+      PERIPHERY_CORE_PUBLIC_KEYS: file:/config/keys/core.pub
+      # Stacks and repos you create in Komodo live here; same path inside and outside (Komodo requires it).
+      PERIPHERY_ROOT_DIRECTORY: /srv/homeserver/komodo
+      PERIPHERY_INCLUDE_DISK_MOUNTS: /etc/hostname
+    volumes:
+      - ${HOMESERVER_DATA}/komodo/keys:/config/keys
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /proc:/proc
+      - /srv/homeserver/komodo:/srv/homeserver/komodo
+
+networks:
+  homeserver:
+    external: true

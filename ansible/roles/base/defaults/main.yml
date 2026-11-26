@@ -1,2 +1,4 @@
 base_timezone: Asia/Jakarta
 base_secrets_file: /etc/homeserver/secrets.env
+# Made once by `homeserver apply` when empty (64 hex characters each); never asked in the wizard.
+base_generated_secrets: [KOMODO_DB_PASSWORD, KOMODO_JWT_SECRET, KOMODO_WEBHOOK_SECRET, NEXTERM_ENCRYPTION_KEY, POCKET_ID_ENCRYPTION_KEY]

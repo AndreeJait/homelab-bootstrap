@@ -1,7 +1,6 @@
 # Cloudflare Tunnel connector (spec AC-7). Remotely managed: public hostnames live in the Zero Trust dashboard.
-# Point every web hostname at the password gate, http://gate:80, named home./beszel./uptime./logs./dockge./backup.
-# <your domain> (stacks/gate/Caddyfile picks the app by that first part).
-# SSH through the tunnel: ssh://host.docker.internal:22 (the firewall allows port 22 from this network).
+# Point them at container names: komodo → http://komodo-core:9120, nexterm → http://nexterm:6989,
+# backup → http://backrest:9898, id → http://pocket-id:1411 (if installed). SSH: ssh://host.docker.internal:22.
 # Started once CF_TUNNEL_TOKEN is set.
 services:
   cloudflared:

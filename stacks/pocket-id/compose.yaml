@@ -1,0 +1,29 @@
+# Pocket ID: optional single sign-on with passkeys (OIDC) for Komodo and Nexterm (spec AC-35).
+# Started only when POCKET_ID_URL is set.
+services:
+  pocket-id:
+    image: ghcr.io/pocket-id/pocket-id:v2
+    container_name: pocket-id
+    restart: unless-stopped
+    networks: [homeserver]   # tunnel target: http://pocket-id:1411
+    environment:
+      TZ: ${TZ}
+      APP_URL: ${POCKET_ID_URL}
+      ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY}
+      TRUST_PROXY: "true"   # behind Cloudflare
+      ANALYTICS_DISABLED: "true"
+    volumes:
+      - ${HOMESERVER_DATA}/pocket-id:/app/data
+    healthcheck:
+      test: ["CMD", "/app/pocket-id", "healthcheck"]
+      interval: 1m30s
+      timeout: 5s
+      retries: 2
+      start_period: 10s
+    labels:
+      homeserver.backup.db: sqlite
+      homeserver.backup.db.dir: ${HOMESERVER_DATA}/pocket-id
+
+networks:
+  homeserver:
+    external: true

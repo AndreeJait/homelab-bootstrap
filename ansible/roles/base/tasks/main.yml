@@ -7,6 +7,27 @@
   ansible.builtin.set_fact:
     base_admin_user: "{{ getent_passwd | dict2items | selectattr('value.1', 'equalto', '1000') | map(attribute='key') | first }}"
 
+# Only fills empty values, so an existing key (e.g. Nexterm's, which its saved credentials depend on) never changes.
+- name: Generate the app secrets that are still empty
+  ansible.builtin.lineinfile:
+    path: "{{ base_secrets_file }}"
+    regexp: "^{{ item }}=.+"
+    line: "{{ item }}={{ lookup('ansible.builtin.password', '/dev/null', chars=['0123456789abcdef'], length=64) }}"
+    state: present
+    mode: "0600"
+  loop: "{{ base_generated_secrets }}"
+  when: >-
+    lookup('ansible.builtin.file', base_secrets_file).splitlines()
+    | select('match', '^' ~ item ~ '=.+') | list | length == 0
+  no_log: true
+
+- name: Drop the empty placeholders of the generated secrets
+  ansible.builtin.lineinfile:
+    path: "{{ base_secrets_file }}"
+    regexp: "^{{ item }}=$"
+    state: absent
+  loop: "{{ base_generated_secrets }}"
+
 - name: Start with no secrets
   ansible.builtin.set_fact:
     base_secrets: {}

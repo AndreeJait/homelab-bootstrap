@@ -12,7 +12,8 @@ export ANSIBLE_CONFIG=$HOMESERVER_DIR/ansible/ansible.cfg
 RESTIC_ETC=$ETC/restic            # one <destination>.env per backup destination, written by Ansible
 DUMP_DIR=/srv/homeserver/backups/db
 STATE_DIR=/var/lib/homeserver
-BACKUP_PATHS=(/srv/homeserver/data /srv/homeserver/user-stacks "$DUMP_DIR" "$ETC/host.yml")
+# secrets.env too: Nexterm's saved credentials can't be read without its key (restic encrypts the backup).
+BACKUP_PATHS=(/srv/homeserver/data /srv/homeserver/komodo "$DUMP_DIR" "$ETC/host.yml" "$ETC/secrets.env")
 KEEP=(--keep-daily 7 --keep-weekly 4 --keep-monthly 6)
 
 usage() {
@@ -26,13 +27,14 @@ Usage: homeserver <command>
   backup                        dump databases and back up to every destination now
   backup-info                   repository URIs and password, for connecting Backrest's UI
   db-dump                       only dump the labelled databases to /srv/homeserver/backups/db
-  restore [destination]         restore app data and databases from a backup
+  update                        pull new images for the base apps and restart the ones that changed
+  restore [destination]         restore app data, Komodo stacks and databases from a backup
   reset [--dry-run] [--reconfigure] [--keep|--clean|--remove PATH] [--backup-to DIR] [--confirm HOSTNAME]
                                 wipe back to a fresh Ubuntu (apps, users, extra packages, chosen folders),
                                 then set everything up again. Shows the plan and asks first.
   clean [--dry-run] [--keep|--clean|--remove PATH] [--backup-to DIR] [--confirm HOSTNAME]
                                 empty or delete chosen folders only
-  logs [provision|setup|backup|reset|clean]
+  logs [provision|setup|backup|update|reset|clean]
                                 show a log (default: provision)
   confirm-network               keep new network settings (otherwise they roll back after 3 minutes)
 USAGE
@@ -194,7 +196,7 @@ dump_sqlite() {
   dir=$(label_of "$name" homeserver.backup.db.dir)
   [[ -d $dir ]] || { echo "$name: homeserver.backup.db.dir '$dir' is not a folder"; return 1; }
   mkdir -p "$DUMP_DIR/$name"
-  for db in "$dir"/*.db; do
+  for db in "$dir"/*.db "$dir"/*.sqlite "$dir"/*.sqlite3; do
     [[ -e $db ]] || continue
     sqlite3 "$db" ".backup '$DUMP_DIR/$name/$(basename "$db").tmp'" &&
       mv "$DUMP_DIR/$name/$(basename "$db").tmp" "$DUMP_DIR/$name/$(basename "$db")" || return 1
@@ -302,7 +304,7 @@ cmd_backup() {
 
 compose_dirs() {
   local file
-  for file in /srv/homeserver/stacks/*/compose.yaml /srv/homeserver/user-stacks/*/compose.yaml; do
+  for file in /srv/homeserver/stacks/*/compose.yaml /srv/homeserver/komodo/stacks/*/compose.yaml; do
     [[ -e $file ]] && dirname "$file"
   done
 }
@@ -323,7 +325,7 @@ restore_dumps() {
     [[ -d $path ]] || continue
     name=$(basename "$path")
     dir=$(label_of "$name" homeserver.backup.db.dir 2>/dev/null) || { echo "skip $name: no such container"; continue; }
-    for db in "$path"*.db; do
+    for db in "$path"*.db "$path"*.sqlite "$path"*.sqlite3; do
       [[ -e $db ]] && cp "$db" "$dir/$(basename "$db")" && rm -f "$dir/$(basename "$db")"-{wal,shm}
     done
     echo "restored $name (sqlite)"
@@ -365,7 +367,7 @@ cmd_restore() {
   read -rp "Snapshot ID to restore [latest]: " snapshot
   snapshot=${snapshot:-latest}
   echo
-  echo "This stops every app, replaces /srv/homeserver/data, user-stacks and the database dumps with"
+  echo "This stops every app, replaces /srv/homeserver/data, komodo and the database dumps with"
   echo "snapshot $snapshot from $name, puts the databases back and starts the apps again."
   local confirm
   read -rp "Type the hostname \"$(hostname)\" to continue: " confirm
@@ -373,7 +375,7 @@ cmd_restore() {
 
   for dir in $(compose_dirs); do docker compose --project-directory "$dir" stop; done
   restic_for "$env" restore "$snapshot" --target / \
-    --include /srv/homeserver/data --include /srv/homeserver/user-stacks --include "$DUMP_DIR" ||
+    --include /srv/homeserver/data --include /srv/homeserver/komodo --include "$DUMP_DIR" ||
     die "restore failed; apps are stopped. Fix the problem and run restore again."
   restore_dumps
   for dir in $(compose_dirs); do docker compose --project-directory "$dir" up -d; done
@@ -433,6 +435,25 @@ cmd_clean() {
   { echo "=== clean $(date -Is)"; python3 "$RESET" execute clean; } 2>&1 | tee -a "$LOG_DIR/clean.log"
 }
 
+# Watchtower is gone (2026-11-25): base stacks get new images when you run this. Stacks you create in
+# Komodo update from Komodo.
+cmd_update() {
+  need_root update
+  take_lock
+  local file dir
+  mkdir -p "$LOG_DIR"
+  {
+    echo "=== update $(date -Is)"
+    for file in /srv/homeserver/stacks/*/compose.yaml; do
+      [[ -e $file ]] || continue
+      dir=$(dirname "$file")
+      echo "--- $(basename "$dir")"
+      docker compose --project-directory "$dir" pull --quiet && docker compose --project-directory "$dir" up -d --remove-orphans
+    done
+    docker image prune -f
+  } 2>&1 | tee -a "$LOG_DIR/update.log"
+}
+
 cmd_status() {
   echo "Host:     $(hostname)"
   if [[ -f $SETUP_DONE ]]; then
@@ -463,7 +484,7 @@ cmd_status() {
 
 cmd_logs() {
   local name=${1:-provision}
-  [[ $name =~ ^(provision|setup|backup|reset|clean)$ ]] || die "logs: choose provision, setup, backup, reset or clean"
+  [[ $name =~ ^(provision|setup|backup|update|reset|clean)$ ]] || die "logs: choose provision, setup, backup, update, reset or clean"
   [[ -r $LOG_DIR/$name.log ]] || die "no $name log yet (or run with sudo)"
   tail -n 200 "$LOG_DIR/$name.log"
 }
@@ -480,6 +501,7 @@ main() {
     backup) cmd_backup "$@" ;;
     backup-info) cmd_backup_info ;;
     db-dump) cmd_db_dump ;;
+    update) cmd_update ;;
     restore) cmd_restore "$@" ;;
     reset) cmd_reset "$@" ;;
     reset-execute) cmd_reset_execute ;;

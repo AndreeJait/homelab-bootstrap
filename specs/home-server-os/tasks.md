@@ -25,7 +25,8 @@ approved: 2026-11-24
 - [x] T12 `homeserver reset`: plan builder, user removal (AC-27), `--reconfigure`, hostname prompt, backup, systemd-run re-exec, wipe steps, re-apply — AC-13 – AC-17 — `bin/homeserver`, `ansible/reset.yml` (on-device test in T13)
 - [x] T12b Folder picker (whiptail + text fallback), defaults in `bin/reset`, protected-path check, `homeserver clean` — AC-18 – AC-21 — `bin/homeserver`, `ansible/group_vars/all.yml` (on-device test in T13)
 - [ ] T13 Test reset in a VM that was "messed up" on purpose (extra packages, containers, users, edited netplan); verify plan output, wrong-hostname abort, SSH-drop survival, keep/clean/remove per folder, protected paths refused, symlink to `/etc` refused, mount point never removed, and that AC-4 – AC-9 pass after — AC-13 – AC-17
-- [x] T14 Password gate (Caddy basic_auth) in front of every web app, hash made only when the password changes — AC-34 — `stacks/gate/`, `ansible/roles/stacks/`, `secrets.env.example` (on-device test in T9/T10)
+- [x] T14 Password gate (Caddy basic_auth) in front of every web app, hash made only when the password changes — AC-34 — `stacks/gate/`, `ansible/roles/stacks/`, `secrets.env.example` (on-device test in T9/T10) — *removed by T15*
+- [x] T15 Switch apps to cloudflared + Komodo (FerretDB) + Nexterm + Backrest + optional Pocket ID; remove gate, Beszel, Uptime Kuma, Dozzle, Homepage, Dockge, Watchtower; generated secrets; stop retired stacks; `homeserver update` — AC-9, AC-26, AC-35, AC-36 — `stacks/`, `ansible/roles/{base,stacks,folders}/`, `bin/`, `secrets.env.example` (on-device test in T9/T10)
 
 ## Verification log
 
@@ -189,3 +190,23 @@ approved: 2026-11-24
 - 2026-11-25, real server: Dozzle's setup screen warned "/data is not mounted" (users/settings would be lost on
   recreate). `stacks/logs` now mounts `${HOMESERVER_DATA}/dozzle:/data` (also backed up nightly). Docker socket
   stays read-only, so Dozzle's container actions/shell stay off. Tests: 52 OK.
+
+### 2026-11-26 — T15 app switch (user decision)
+- Decisions (asked): identity provider Pocket ID (optional install); Komodo database FerretDB (no AVX needed, Postgres
+  dump); password gate removed; nightly restic backup and the Backrest UI kept; Watchtower removed.
+- Checked upstream before writing: Komodo v2 FerretDB compose (postgres-documentdb + ferretdb + core + periphery,
+  `PERIPHERY_CORE_ADDRESS=ws://core:9120`, `PERIPHERY_CONNECT_AS`, keys in `/config/keys`, root dir same path
+  inside/outside), Komodo compose.env variables (init admin, registration, OIDC provider/client), Nexterm docs
+  (`nexterm/aio`, port 6989, `ENCRYPTION_KEY` from `openssl rand -hex 32`, host network only needed for WoL/localhost),
+  Pocket ID (only `ENCRYPTION_KEY` required, `APP_URL`, `/app/data`, port 1411, `TRUST_PROXY`).
+- `python3 -B -m unittest discover -s tests` → 54 OK. New/changed: tunnel targets in comments match containers and the
+  tunnel comment (komodo-core:9120, nexterm:6989, backrest:9898, pocket-id:1411); Komodo Periphery root is the same
+  path inside and out; generated secrets listed empty in the example; secrets screen asks only the 7 typed values,
+  refuses an http URL with a path, strips a trailing slash, never asks generated/backup/Wi-Fi keys.
+- Scratch playbook (real role tasks, sample secrets.env): generated secrets filled only where empty, an existing
+  Nexterm key kept, placeholders removed, second run changed=0 with secrets.env byte-identical; stale stack folders
+  `beszel-old`, `gate` picked for shutdown; active stacks follow the settings (full → komodo + pocket-id + OIDC on;
+  admin only → komodo, OIDC off, KOMODO_URL falls back to localhost; token only → tunnel, no komodo).
+- ansible-lint `production`, syntax-check ok, shellcheck clean.
+- Not verified yet (needs Docker, T9/T10): the images starting together, Periphery connecting to Core, FerretDB auth
+  with the generated password, Pocket ID ↔ Komodo OIDC, Nexterm SSH to host.docker.internal, `homeserver update`.
