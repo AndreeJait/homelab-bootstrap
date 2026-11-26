@@ -459,8 +459,19 @@ def execute(plan):
     if plan["packages"]:
         subprocess.run(["apt-get", "purge", "-y", *plan["packages"]], check=True, env=env)
     subprocess.run(["apt-get", "autoremove", "--purge", "-y"], check=True, env=env)
+    # A daemon left running after its state folder is deleted fails every image pull until restarted.
+    sh("systemctl", "stop", "docker.socket", "docker.service", "containerd.service", check=False)
     for path in ("/var/lib/docker", "/var/lib/containerd"):
         remove_path(path)
+    # Docker forgets its networks with /var/lib/docker, but their bridges and NAT rules stay in the kernel.
+    # A new network with the same subnet then has its replies routed to the dead bridge.
+    for link in run("ip", "-o", "link", "show", "type", "bridge", check=False).stdout.splitlines():
+        name = link.split(": ")[1].split("@")[0]
+        if name == "docker0" or name.startswith("br-"):
+            sh("ip", "link", "delete", name, check=False)
+    for rule in run("iptables", "-t", "nat", "-S", "POSTROUTING", check=False).stdout.splitlines():
+        if "MASQUERADE" in rule and ("docker0" in rule or " br-" in rule):
+            sh("iptables", "-t", "nat", "-D", *rule.split()[1:], check=False)
     if plan["conffiles"]:
         step("Config files back to the package version")
         subprocess.run(["apt-get", "install", "--reinstall", "-y", "-o", "Dpkg::Options::=--force-confask,confnew,confmiss",

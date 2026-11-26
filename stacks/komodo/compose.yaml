@@ -3,7 +3,9 @@
 # Periphery connects out to Core, so nothing listens for it. Started once the Komodo admin is set.
 services:
   komodo-postgres:
-    image: ghcr.io/ferretdb/postgres-documentdb
+    # Pinned as a pair with FerretDB below: Komodo's FerretDB guide warns updates can break compatibility.
+    # postgres-documentdb 0.107.0~ferretdb~2.7.0
+    image: ghcr.io/ferretdb/postgres-documentdb@sha256:2386795ec2aa7ae559304361979f1dc5708d383ee9020ae63dadc2940dfe58f7
     container_name: komodo-postgres
     restart: unless-stopped
     networks: [homeserver]
@@ -18,7 +20,7 @@ services:
       - ${HOMESERVER_DATA}/komodo/postgres:/var/lib/postgresql/data
 
   komodo-ferretdb:
-    image: ghcr.io/ferretdb/ferretdb
+    image: ghcr.io/ferretdb/ferretdb:2.7.0@sha256:5706414241eb84f0515512c37b46db0f1b1eac9e5ceb7e4c2523211c184b1985
     container_name: komodo-ferretdb
     restart: unless-stopped
     networks: [homeserver]
@@ -28,7 +30,7 @@ services:
     environment:
       FERRETDB_POSTGRESQL_URL: postgres://komodo:${KOMODO_DB_PASSWORD}@komodo-postgres:5432/postgres
     volumes:
-      - ${HOMESERVER_DATA}/komodo/ferretdb-state:/state
+      - ${HOMESERVER_DATA}/komodo/ferretdb-state:/state   # owned by 1000:1000 (FerretDB's user), made by the stacks role
 
   komodo-core:
     image: ghcr.io/moghtech/komodo-core:2

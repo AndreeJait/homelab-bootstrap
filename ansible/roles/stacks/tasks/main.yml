@@ -83,6 +83,16 @@
   loop: "{{ stacks_active }}"
   no_log: true
 
+- name: Create the data folders of containers that don't run as root
+  ansible.builtin.file:
+    path: "{{ stacks_data }}/{{ item.1.path }}"
+    state: directory
+    owner: "{{ item.1.owner }}"
+    group: "{{ item.1.owner }}"
+    mode: "0700"
+  loop: "{{ stacks_owned_folders | dict2items | subelements('value') }}"
+  when: item.0.key in stacks_active
+
 - name: Start or update the stacks
   ansible.builtin.command:
     cmd: docker compose up -d --remove-orphans --quiet-pull

@@ -51,11 +51,12 @@
     mode: "0644"
   notify: Restart docker
 
-- name: Start Docker at boot
+- name: Start containerd and Docker at boot
   ansible.builtin.systemd:
-    name: docker
+    name: "{{ item }}"
     enabled: true
     state: started
+  loop: [containerd, docker]
 
 - name: Let the admin user run docker without sudo
   ansible.builtin.user:

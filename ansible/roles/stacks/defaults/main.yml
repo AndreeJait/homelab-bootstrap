@@ -9,3 +9,8 @@ stacks_env:
            KOMODO_URL, SERVER_NAME, KOMODO_OIDC_ENABLED, POCKET_ID_URL, KOMODO_OIDC_CLIENT_ID, KOMODO_OIDC_CLIENT_SECRET]
   nexterm: [NEXTERM_ENCRYPTION_KEY]
   pocket-id: [POCKET_ID_URL, POCKET_ID_ENCRYPTION_KEY]
+
+# Data folders of containers that don't run as root. Docker would create them owned by root, which they can't write.
+stacks_owned_folders:
+  komodo:
+    - { path: komodo/ferretdb-state, owner: 1000 }
