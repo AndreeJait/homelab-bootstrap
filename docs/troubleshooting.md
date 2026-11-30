@@ -22,8 +22,10 @@ docker logs <container> --tail 50
 
 | Symptom | Cause and fix |
 | --- | --- |
+| Containers have no network after a reset or Docker problem | `sudo homeserver docker repair`. If that doesn't help: `sudo homeserver docker reinstall --force` (reboots; named volumes are lost, bind-mounted folders kept). |
 | Image pulls fail with `mkdir /var/lib/containerd/…/ingest: no such file or directory` | containerd was still running when its folder was deleted. Run `sudo systemctl restart containerd docker`, then `sudo homeserver apply`. The reset now stops it first. |
 | cloudflared: `failed to dial … 7844: i/o timeout`, and the pre-checks fail even for `api.cloudflare.com:443` | Containers have no internet; check with `docker run --rm --network homeserver curlimages/curl -sI https://api.cloudflare.com`. If `sudo iptables -t nat -S POSTROUTING` shows two MASQUERADE rules for `172.30.0.0/24` on different `br-…` bridges, an old network's bridge survived. Delete the bridge that isn't `br-<first 12 chars of docker network inspect homeserver -f '{{.Id}}'>` with `sudo ip link delete br-…`, delete its rule, then `sudo systemctl restart docker`. The reset now removes leftover bridges. |
+| `WARNING: no successful backup in the last 36 hours` at login | Check `homeserver logs backup`. Usual causes: the USB disk unplugged, the Google login expired (the Google app is not published), or Docker down so the dumps failed. |
 | `failed to sufficiently increase receive buffer size` | Harmless; QUIC is just a little slower. |
 | A hostname shows nothing, `nslookup host 1.1.1.1` says `NXDOMAIN` | The DNS record is missing. Add a proxied CNAME `<sub>` → `<tunnel-id>.cfargotunnel.com`, and delete any old record with that name. |
 | Error 502 | The tunnel can't reach the app: the container isn't running, or the hostname's URL is wrong. It must be the container name and port (e.g. `nexterm:6989`), never `localhost`. |

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""What `homeserver backup` backs up and dumps, discovered from Docker (spec AC-29, AC-39).
+
+Reads `docker inspect` output (a JSON list of containers) on stdin and prints the plan:
+  --format json      {"paths": [...], "excludes": [...], "dumps": [{"container", "kind", "dir"}]}
+  --format paths     one folder per line
+  --format excludes  one folder per line: database files inside the paths that the dumps cover
+  --format dumps   "<container> <kind> <dir or ->" per line
+"""
+import argparse
+import json
+import os
+import sys
+
+# Folders that are the operating system or Docker's plumbing, never app data.
+SYSTEM_ROOTS = ("/proc", "/sys", "/dev", "/run", "/var/run", "/etc", "/usr", "/boot", "/lib", "/lib64", "/bin",
+                "/sbin", "/mnt/backup", "/srv/homeserver/backups", "/srv/homeserver/restore")
+# Where database images keep their files; the dump covers them, and a live copy of them isn't consistent.
+DB_DATA_DIRS = {
+    "postgres": ("/var/lib/postgresql", "/bitnami/postgresql", "/home/postgres/pgdata"),
+    "mysql": ("/var/lib/mysql", "/bitnami/mysql", "/bitnami/mariadb"),
+    "mongo": ("/data/db", "/data/configdb", "/bitnami/mongodb"),
+}
+# Image names that contain a database's name but are tools around it.
+NOT_A_DATABASE = ("exporter", "express", "commander", "insight", "pgadmin", "adminer", "backup", "pgbouncer")
+DB_KINDS = ("postgres", "mysql", "mongo", "redis", "sqlite")
+
+
+def image_name(image):
+    """'ghcr.io/ferretdb/postgres-documentdb:17@sha256:…' → 'postgres-documentdb'."""
+    return image.split("@")[0].rsplit("/", 1)[-1].split(":")[0].lower()
+
+
+def detect_kind(image):
+    name = image_name(image)
+    if any(word in name for word in NOT_A_DATABASE):
+        return None
+    if any(word in name for word in ("postgres", "postgis", "timescale", "pgvector")):
+        return "postgres"
+    if "mysql" in name or "mariadb" in name:
+        return "mysql"
+    if name.startswith("mongo"):
+        return "mongo"
+    if name.startswith(("redis", "valkey")):
+        return "redis"
+    return None
+
+
+def is_inside(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def collapse(paths):
+    """Sorted, without duplicates and without folders inside another listed folder."""
+    result = []
+    for path in sorted(set(p.rstrip("/") or "/" for p in paths)):
+        if not any(is_inside(path, kept) for kept in result):
+            result.append(path)
+    return result
+
+
+def plan(containers, always=(), is_dir=os.path.isdir):
+    paths, excludes, dumps = list(always), [], []
+    for container in containers:
+        name = container["Name"].lstrip("/")
+        labels = container["Config"].get("Labels") or {}
+        if labels.get("homeserver.backup", "").lower() in ("false", "no", "0", "off"):
+            continue
+        kind = labels.get("homeserver.backup.db") or detect_kind(container["Config"].get("Image", ""))
+        running = container.get("State", {}).get("Running", False)
+        dumped = running and kind in DB_KINDS
+        if dumped:
+            dumps.append({"container": name, "kind": kind, "dir": labels.get("homeserver.backup.db.dir", "")})
+        excluded = [p.strip() for p in labels.get("homeserver.backup.exclude", "").split(",") if p.strip()]
+        for mount in container.get("Mounts") or []:
+            source, target = mount.get("Source", ""), mount.get("Destination", "")
+            if mount.get("Type") not in ("bind", "volume") or not source or source == "/":
+                continue
+            if any(is_inside(source, root) for root in SYSTEM_ROOTS) or source.endswith(".sock"):
+                continue
+            if dumped and any(is_inside(target, d) for d in DB_DATA_DIRS.get(kind, ())):
+                excludes.append(source)  # it may sit inside an always-backed-up folder
+                continue
+            if any(is_inside(source, p) or is_inside(target, p) for p in excluded):
+                continue
+            if is_dir(source):
+                paths.append(source)
+    kept = collapse(paths)
+    return {"paths": kept,
+            "excludes": sorted({e for e in excludes if any(is_inside(e, p) for p in kept)}),
+            "dumps": sorted(dumps, key=lambda d: d["container"])}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--format", choices=["json", "paths", "excludes", "dumps"], default="json")
+    parser.add_argument("--always", action="append", default=[], help="folder to back up even if no container uses it")
+    args = parser.parse_args(argv)
+    result = plan(json.load(sys.stdin), [p for p in args.always if os.path.isdir(p)])
+    if args.format in ("paths", "excludes"):
+        print("\n".join(result[args.format]))
+    elif args.format == "dumps":
+        print("\n".join(f"{d['container']} {d['kind']} {d['dir'] or '-'}" for d in result["dumps"]))
+    else:
+        print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

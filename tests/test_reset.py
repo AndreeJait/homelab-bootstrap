@@ -151,7 +151,8 @@ class RenderPlanTests(unittest.TestCase):
                 "units": [], "cron": []}
         text = reset.render_plan(plan)
         self.assertIn("NOT purged", text)
-        self.assertIn("setup questions again", text)
+        self.assertIn("reboots", text)
+        self.assertIn("setup questions start again", text)
 
     def test_clean_plan_lists_folders_only(self):
         plan = {"mode": "clean", "hostname": "h", "backup_to": "", "folders": [

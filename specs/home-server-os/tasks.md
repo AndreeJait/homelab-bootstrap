@@ -27,6 +27,10 @@ approved: 2026-11-24
 - [ ] T13 Test reset in a VM that was "messed up" on purpose (extra packages, containers, users, edited netplan); verify plan output, wrong-hostname abort, SSH-drop survival, keep/clean/remove per folder, protected paths refused, symlink to `/etc` refused, mount point never removed, and that AC-4 – AC-9 pass after — AC-13 – AC-17
 - [x] T14 Password gate (Caddy basic_auth) in front of every web app, hash made only when the password changes — AC-34 — `stacks/gate/`, `ansible/roles/stacks/`, `secrets.env.example` (on-device test in T9/T10) — *removed by T15*
 - [x] T15 Switch apps to cloudflared + Komodo (FerretDB) + Nexterm + Backrest + optional Pocket ID; remove gate, Beszel, Uptime Kuma, Dozzle, Homepage, Dockge, Watchtower; generated secrets; stop retired stacks; `homeserver update` — AC-9, AC-26, AC-35, AC-36 — `stacks/`, `ansible/roles/{base,stacks,folders}/`, `bin/`, `secrets.env.example` (on-device test in T9/T10)
+- [x] T16 Docker repair + force reinstall with reboot (reset uses it), optional backups, discovered backup paths and
+  DB dumps, `backup --plan`, webhook, 36-hour warning, minimal `secrets.env` — AC-28, AC-29, AC-32, AC-37 – AC-41 —
+  `bin/{homeserver,reset,setup-wizard,backup-plan}`, `system/homeserver-after-boot.service`,
+  `ansible/roles/{backup,stacks,base}/`, `secrets.env.example`, `tests/`, `docs/` (on-device test in T10/T13)
 
 ## Verification log
 
@@ -215,3 +219,23 @@ approved: 2026-11-24
 - 2026-11-26 T13 real run: after reset the tunnel container had no internet (`homeserver` network 000, default bridge 301): two MASQUERADE rules for 172.30.0.0/24 on two bridges — the old network's bridge survived deleting /var/lib/docker and took the replies. Fix: reset deletes leftover `br-*`/`docker0` bridges and their NAT rules after removing Docker state. Server workaround: delete the stale bridge + its rule, restart docker.
 - 2026-11-26 T15 real run: Komodo Core never came up — FerretDB crash-looped on `open /state/state.json: permission denied (running as 1000:1000)` because Docker created the bind folder as root; Core then exits (no database) and Periphery gets connection refused. Fix: stacks role creates `komodo/ferretdb-state` owned by 1000 (`stacks_owned_folders`); FerretDB 2.7.0 and postgres-documentdb 0.107.0~ferretdb~2.7.0 pinned by digest. 54 tests OK, ansible-lint production passed.
 - 2026-11-26 AC-35 real run: first Pocket ID sign-in to Komodo failed with `User registration is disabled` — KOMODO_DISABLE_USER_REGISTRATION also blocks OIDC users. Fix: KOMODO_DISABLE_LOCAL_USER_REGISTRATION=true + KOMODO_DISABLE_OIDC_USER_REGISTRATION=false; new OIDC users stay disabled until an admin enables them.
+
+### 2026-11-30 — T16 Docker repair/reinstall, optional discovered backups, minimal secrets (user decision)
+
+- `homeserver docker repair` (stop → delete docker0/br-*/veth + Docker iptables rules/chains, ufw untouched →
+  start → apply) and `docker reinstall --force [--confirm HOST]` (purge, delete state, network cleanup, arm
+  `homeserver-after-boot.service`, reboot; after boot: apply, then `up -d` of Komodo stack folders). `reset` now
+  ends with the same arm + reboot; `--reconfigure` hands over to the first-boot questions. The unit is also kept by
+  reset (`KEEP_UNITS`) and installed by the base role and on the fly by `arm_after_boot`.
+- Backups optional (wizard "Set up backups?" → no = no destinations, no timer, no Backrest; `backup-enabled`
+  marker). `bin/backup-plan` discovers paths/dumps/excludes from `docker inspect`; dumps for postgres, mysql,
+  mongo, redis by image or label, sqlite by label; `backup --plan`; optional `BACKUP_WEBHOOK_URL` JSON report;
+  36-hour warning in `status` and the login message. Restore puts back every snapshot path except `/etc/homeserver`
+  (copied to `restore/etc-homeserver`), then loads Postgres/MySQL/Mongo/SQLite dumps.
+- `secrets.env.example` lists 4 required keys + the Pocket ID group (asked only after a yes); empty values are
+  not written; backup/Wi-Fi keys are taken from a USB secrets.env when present.
+- `python3 -B -m unittest discover -s tests`: 65 tests OK (new `tests/test_backup_plan.py`: image detection,
+  bind/volume/system paths, DB data folders left to the dump, stopped DB copied, opt-out/exclude/sqlite labels,
+  nesting, single files). shellcheck clean; `ansible-playbook --syntax-check` ok; ansible-lint `production` passed.
+- Not verified yet (needs the server): a real reboot through `homeserver-after-boot.service`, `docker repair`
+  on the broken-bridge state, dumps of the user's MySQL/Postgres/Redis stack and n8n/MinIO volumes, webhook to n8n.

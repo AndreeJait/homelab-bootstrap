@@ -48,7 +48,7 @@ MANAGED_FILES = [
     "/etc/docker",
 ]
 # The SSH drop-in stays: removing it mid-reset would turn password logins back on until apply.
-KEEP_UNITS = {"homeserver-firstboot.service"}
+KEEP_UNITS = {"homeserver-firstboot.service", "homeserver-after-boot.service"}
 SLEEP_TARGETS = ["sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target", "suspend-then-hibernate.target"]
 
 DEFAULT_ACTIONS = {
@@ -175,8 +175,9 @@ def render_plan(plan):
         lines.append("Firewall rules reset; the Cloudflare tunnel container goes with Docker (the tunnel stays in your dashboard)")
         lines.append(f"Kept: your account ({plan['admin']}) and its ~/.ssh, SSH access, /etc/homeserver (setup answers + secrets),"
                      " network settings")
-        lines.append("Afterwards: " + ("setup questions again (sudo homeserver setup)" if plan["reconfigure"]
-                                      else "`homeserver apply` sets everything up again"))
+        lines.append("Afterwards: the server reboots (clears Docker's leftover network state), then "
+                     + ("the setup questions start again (on SSH login, or: sudo homeserver setup)" if plan["reconfigure"]
+                        else "`homeserver apply` sets everything up again"))
     if plan["backup_to"]:
         lines.append(f"First, back up the folders above and /etc/homeserver to {plan['backup_to']}")
     return "\n".join(lines)

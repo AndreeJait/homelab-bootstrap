@@ -12,8 +12,13 @@ export ANSIBLE_CONFIG=$HOMESERVER_DIR/ansible/ansible.cfg
 RESTIC_ETC=$ETC/restic            # one <destination>.env per backup destination, written by Ansible
 DUMP_DIR=/srv/homeserver/backups/db
 STATE_DIR=/var/lib/homeserver
-# secrets.env too: Nexterm's saved credentials can't be read without its key (restic encrypts the backup).
-BACKUP_PATHS=(/srv/homeserver/data /srv/homeserver/komodo "$DUMP_DIR" "$ETC/host.yml" "$ETC/secrets.env")
+# Present while a reset or Docker reinstall waits for its reboot; holds the log name (reset|docker).
+AFTER_BOOT=$STATE_DIR/apply-after-boot
+BACKUP_PLAN=$HOMESERVER_DIR/bin/backup-plan
+# Backed up even when no container mounts them; the rest is discovered from Docker (AC-39). host.yml and
+# secrets.env are added too: Nexterm's saved credentials can't be read without its key (restic encrypts the backup).
+ALWAYS_PATHS=(/srv/homeserver/data /srv/homeserver/komodo)
+RESTORE_DIR=/srv/homeserver/restore
 KEEP=(--keep-daily 7 --keep-weekly 4 --keep-monthly 6)
 
 usage() {
@@ -24,17 +29,22 @@ Usage: homeserver <command>
                                 answer the setup questions (all, or one section), then apply
   apply                         update this repo and apply the configuration (safe to repeat)
   status                        network, services, last apply and last backup
-  backup                        dump databases and back up to every destination now
+  backup [--plan]               dump databases and back up to every destination now
+                                (--plan: only show which folders and databases would be backed up)
   backup-info                   repository URIs and password, for connecting Backrest's UI
   db-dump                       only dump the labelled databases to /srv/homeserver/backups/db
   update                        pull new images for the base apps and restart the ones that changed
   restore [destination]         restore app data, Komodo stacks and databases from a backup
+  docker repair                 fix Docker networking (leftover bridges and firewall rules); keeps all data
+  docker reinstall --force [--confirm HOSTNAME]
+                                remove Docker completely (containers, images, named volumes), reboot,
+                                install it again and start the apps. Bind-mounted folders are kept.
   reset [--dry-run] [--reconfigure] [--keep|--clean|--remove PATH] [--backup-to DIR] [--confirm HOSTNAME]
                                 wipe back to a fresh Ubuntu (apps, users, extra packages, chosen folders),
-                                then set everything up again. Shows the plan and asks first.
+                                reboot, then set everything up again. Shows the plan and asks first.
   clean [--dry-run] [--keep|--clean|--remove PATH] [--backup-to DIR] [--confirm HOSTNAME]
                                 empty or delete chosen folders only
-  logs [provision|setup|backup|update|reset|clean]
+  logs [provision|setup|backup|update|reset|clean|docker]
                                 show a log (default: provision)
   confirm-network               keep new network settings (otherwise they roll back after 3 minutes)
 USAGE
@@ -183,6 +193,15 @@ label_of() {
   docker inspect -f "{{ index .Config.Labels \"$2\" }}" "$1"
 }
 
+# The backup plan (bin/backup-plan) for every container Docker knows, running or stopped.
+backup_plan() {
+  local ids
+  ids=$(docker ps -aq 2>/dev/null || true)
+  # shellcheck disable=SC2086  # one argument per container id
+  { if [[ -n $ids ]]; then docker inspect $ids; else echo '[]'; fi; } |
+    python3 "$BACKUP_PLAN" --format "$1" "${ALWAYS_PATHS[@]/#/--always=}"
+}
+
 # Writes a command's output to a file only if the whole command succeeds.
 dump_to() {
   local out=$1
@@ -192,8 +211,7 @@ dump_to() {
 
 # SQLite's online backup is safe while the app keeps writing.
 dump_sqlite() {
-  local name=$1 dir db
-  dir=$(label_of "$name" homeserver.backup.db.dir)
+  local name=$1 dir=$2 db
   [[ -d $dir ]] || { echo "$name: homeserver.backup.db.dir '$dir' is not a folder"; return 1; }
   mkdir -p "$DUMP_DIR/$name"
   for db in "$dir"/*.db "$dir"/*.sqlite "$dir"/*.sqlite3; do
@@ -203,27 +221,31 @@ dump_sqlite() {
   done
 }
 
-# Dumps every running container labelled homeserver.backup.db=sqlite|postgres|mysql.
+# Dumps every running database container: found by its image, or by label homeserver.backup.db (AC-29).
+# Credentials come from the container's own environment.
 # shellcheck disable=SC2016  # $VARs in single quotes are expanded by the database container's shell.
 db_dump() {
-  local failed=0 name kind
+  local failed=0 name kind dir
   mkdir -p "$DUMP_DIR"
-  while read -r name; do
+  while read -r name kind dir; do
     [[ -n $name ]] || continue
-    kind=$(label_of "$name" homeserver.backup.db)
     if case $kind in
-      sqlite) dump_sqlite "$name" ;;
-      postgres) dump_to "$DUMP_DIR/$name.sql.gz" docker exec "$name" sh -c 'pg_dumpall -U "${POSTGRES_USER:-postgres}"' ;;
-      mysql) dump_to "$DUMP_DIR/$name.sql.gz" docker exec "$name" sh -c \
+      sqlite) dump_sqlite "$name" "$dir" ;;
+      postgres) dump_to "$DUMP_DIR/$name.postgres.sql.gz" docker exec "$name" sh -c 'pg_dumpall -U "${POSTGRES_USER:-postgres}"' ;;
+      mysql) dump_to "$DUMP_DIR/$name.mysql.sql.gz" docker exec "$name" sh -c \
         'exec "$(command -v mariadb-dump || command -v mysqldump)" --all-databases --single-transaction -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"' ;;
-      *) echo "$name: unknown homeserver.backup.db=$kind"; false ;;
+      mongo) dump_to "$DUMP_DIR/$name.mongo.archive.gz" docker exec "$name" sh -c \
+        'exec mongodump --archive --quiet ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" --password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}' ;;
+      # Redis writes its dump.rdb into its data folder, which the file backup then picks up.
+      redis) docker exec "$name" sh -c 'redis-cli ${REDIS_PASSWORD:+-a "$REDIS_PASSWORD" --no-auth-warning} SAVE' | grep -q OK ;;
+      *) echo "$name: unknown database kind $kind"; false ;;
     esac; then
       echo "dumped $name ($kind)"
     else
-      echo "FAILED to dump $name"
+      echo "FAILED to dump $name ($kind)"
       failed=1
     fi
-  done < <(docker ps --filter label=homeserver.backup.db --format '{{.Names}}')
+  done < <(backup_plan dumps)
   return $failed
 }
 
@@ -249,20 +271,41 @@ cmd_backup_init() {
   return $failed
 }
 
+# Optional report of every run, e.g. to an n8n webhook for Telegram or e-mail alerts (AC-40). Never fails the backup.
+notify_webhook() {
+  local url result=$1 failed=$2 started=$3
+  url=$(sed -n 's/^BACKUP_WEBHOOK_URL=//p' "$ETC/secrets.env" 2>/dev/null)
+  [[ -n $url ]] || return 0
+  python3 - "$result" "$failed" "$started" "$(hostname)" <<'PY' |
+import json, sys, datetime
+result, failed, started, host = sys.argv[1:5]
+print(json.dumps({"host": host, "result": result, "failed": failed.split(), "started": started,
+                  "finished": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}))
+PY
+    curl -fsS -m 20 -o /dev/null -H 'Content-Type: application/json' --data-binary @- "$url" ||
+    echo "webhook: could not reach BACKUP_WEBHOOK_URL (the backup itself is unaffected)"
+}
+
 run_backup() {
-  local env name failed=() prune=()
+  local env name failed=() prune=() paths=() excludes=() started
+  started=$(date -Is)
   [[ $(date +%u) == 7 ]] && prune=(--prune)
   if [[ -z $(destinations) ]]; then
-    echo "No backup destinations configured: sudo homeserver setup backup"
+    echo "Backups are off: sudo homeserver setup backup"
     return 1
   fi
   db_dump || failed+=(db-dump)
+  mapfile -t paths < <(backup_plan paths)
+  mapfile -t excludes < <(backup_plan excludes)
+  paths+=("$DUMP_DIR" "$ETC/host.yml" "$ETC/secrets.env")
+  echo "Backing up: ${paths[*]}"
+  [[ ${#excludes[@]} -gt 0 ]] && echo "Covered by the dumps, not copied: ${excludes[*]}"
   mkdir -p "$STATE_DIR"
   for env in $(destinations); do
     name=$(basename "$env" .env)
     echo "--- $name"
     # One destination failing (USB unplugged, no internet) must not stop the others.
-    if restic_for "$env" backup --tag nightly --exclude-caches "${BACKUP_PATHS[@]}" &&
+    if restic_for "$env" backup --tag nightly --exclude-caches "${excludes[@]/#/--exclude=}" "${paths[@]}" &&
        restic_for "$env" forget --tag nightly "${KEEP[@]}" "${prune[@]}"; then
       date -Is > "$STATE_DIR/backup-$name.ok"
     else
@@ -271,9 +314,11 @@ run_backup() {
   done
   if [[ ${#failed[@]} -gt 0 ]]; then
     echo "=== backup result failed: ${failed[*]}"
+    notify_webhook failed "${failed[*]}" "$started"
     return 1
   fi
   echo "=== backup result ok"
+  notify_webhook ok "" "$started"
 }
 
 # What Backrest's "Add repo" form needs. Prints the password: run it only on a screen you trust.
@@ -294,12 +339,24 @@ cmd_backup() {
     cmd_backup_init
     return
   fi
+  if [[ ${1:-} == --plan ]]; then
+    need_root backup --plan
+    backup_plan json
+    return
+  fi
   need_root backup
   # Own lock: a backup may run while `homeserver apply` does.
   exec 8>/run/homeserver-backup.lock
   flock -n 8 || die "a backup is already running."
   mkdir -p "$LOG_DIR"
   { echo "=== backup $(date -Is)"; run_backup; } 2>&1 | tee -a "$LOG_DIR/backup.log"
+}
+
+# Prints "overdue" when backups are on (for 36 hours already) and no destination succeeded in that time (AC-40).
+backup_overdue() {
+  [[ -e $STATE_DIR/backup-enabled ]] || return 0
+  [[ -n $(find "$STATE_DIR/backup-enabled" -mmin +2160) ]] || return 0
+  [[ -n $(find "$STATE_DIR" -maxdepth 1 -name 'backup-*.ok' -mmin -2160) ]] || echo overdue
 }
 
 compose_dirs() {
@@ -320,7 +377,7 @@ wait_until() {
 # Puts database dumps back after the files are restored (the dumps are consistent, live files may not be).
 # shellcheck disable=SC2016  # $VARs in single quotes are expanded by the database container's shell.
 restore_dumps() {
-  local path name db dir
+  local path name db dir file kind
   for path in "$DUMP_DIR"/*/; do
     [[ -d $path ]] || continue
     name=$(basename "$path")
@@ -330,19 +387,31 @@ restore_dumps() {
     done
     echo "restored $name (sqlite)"
   done
-  for path in "$DUMP_DIR"/*.sql.gz; do
+  for path in "$DUMP_DIR"/*.gz; do
     [[ -e $path ]] || continue
-    name=$(basename "$path" .sql.gz)
+    file=$(basename "$path")
+    case $file in
+      *.postgres.sql.gz) name=${file%.postgres.sql.gz}; kind=postgres ;;
+      *.mysql.sql.gz) name=${file%.mysql.sql.gz}; kind=mysql ;;
+      *.mongo.archive.gz) name=${file%.mongo.archive.gz}; kind=mongo ;;
+      *.sql.gz) name=${file%.sql.gz}; kind=$(label_of "$name" homeserver.backup.db 2>/dev/null || true) ;;  # before 2026-11-30
+      *) continue ;;
+    esac
     docker start "$name" >/dev/null || { echo "skip $name: no such container"; continue; }
-    if case $(label_of "$name" homeserver.backup.db) in
+    if case $kind in
       postgres)
         wait_until docker exec "$name" sh -c 'pg_isready -U "${POSTGRES_USER:-postgres}"' &&
           gunzip -c "$path" | docker exec -i "$name" sh -c 'psql -q -U "${POSTGRES_USER:-postgres}" -d postgres' ;;
       mysql)
         wait_until docker exec "$name" sh -c '"$(command -v mariadb-admin || command -v mysqladmin)" ping -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"' &&
           gunzip -c "$path" | docker exec -i "$name" sh -c '"$(command -v mariadb || command -v mysql)" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"' ;;
+      mongo)
+        wait_until docker exec "$name" sh -c '(command -v mongosh || command -v mongo) >/dev/null && "$(command -v mongosh || command -v mongo)" --quiet --eval 1' &&
+          gunzip -c "$path" | docker exec -i "$name" sh -c \
+            'exec mongorestore --archive --drop --quiet ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" --password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}' ;;
+      *) false ;;
     esac; then
-      echo "restored $name"
+      echo "restored $name ($kind)"
     else
       echo "FAILED to restore $name: check it by hand"
     fi
@@ -352,7 +421,7 @@ restore_dumps() {
 cmd_restore() {
   need_root restore
   take_lock
-  local names=() name env snapshot dir
+  local names=() name env snapshot confirm running=()
   for env in $(destinations); do names+=("$(basename "$env" .env)"); done
   [[ ${#names[@]} -gt 0 ]] || die "no backup destinations configured: sudo homeserver setup backup"
   name=${1:-}
@@ -367,18 +436,19 @@ cmd_restore() {
   read -rp "Snapshot ID to restore [latest]: " snapshot
   snapshot=${snapshot:-latest}
   echo
-  echo "This stops every app, replaces /srv/homeserver/data, komodo and the database dumps with"
-  echo "snapshot $snapshot from $name, puts the databases back and starts the apps again."
-  local confirm
+  echo "This stops every running container, puts back every folder in snapshot $snapshot from $name"
+  echo "(app data, Komodo stacks, container volumes, database dumps), loads the databases back and starts"
+  echo "the containers again. /etc/homeserver is NOT overwritten: its saved copy goes to $RESTORE_DIR/etc-homeserver."
   read -rp "Type the hostname \"$(hostname)\" to continue: " confirm
   [[ $confirm == "$(hostname)" ]] || die "cancelled; nothing changed."
 
-  for dir in $(compose_dirs); do docker compose --project-directory "$dir" stop; done
-  restic_for "$env" restore "$snapshot" --target / \
-    --include /srv/homeserver/data --include /srv/homeserver/komodo --include "$DUMP_DIR" ||
-    die "restore failed; apps are stopped. Fix the problem and run restore again."
+  mapfile -t running < <(docker ps -q)
+  [[ ${#running[@]} -gt 0 ]] && docker stop "${running[@]}" >/dev/null
+  restic_for "$env" restore "$snapshot" --target / --exclude "$ETC" ||
+    die "restore failed; containers are stopped. Fix the problem and run restore again."
+  restic_for "$env" restore "$snapshot" --target "$RESTORE_DIR/etc-homeserver" --include "$ETC" || true
   restore_dumps
-  for dir in $(compose_dirs); do docker compose --project-directory "$dir" up -d; done
+  [[ ${#running[@]} -gt 0 ]] && docker start "${running[@]}" >/dev/null
   echo "Restore finished. Check your apps, then run: sudo homeserver status"
 }
 
@@ -396,7 +466,8 @@ cmd_reset() {
   mkdir -p "$LOG_DIR"
   echo "=== reset $(date -Is)" >> "$LOG_DIR/reset.log"
   systemd-run --unit=homeserver-reset --collect /usr/local/bin/homeserver reset-execute
-  echo "Reset started. It keeps going if you disconnect; follow it later with: homeserver logs reset"
+  echo "Reset started. It keeps going if you disconnect, and ends with a reboot."
+  echo "Follow it (also after the reboot) with: homeserver logs reset"
   tail -n 0 -F "$LOG_DIR/reset.log" &
   local tail_pid=$!
   while systemctl is-active --quiet homeserver-reset; do sleep 2; done
@@ -414,14 +485,145 @@ cmd_reset_execute() {
     echo "=== reset result failed: see the step above; run sudo homeserver reset again after fixing it"
     return 1
   fi
-  # --reconfigure removed the answers: the setup questions come back instead of an apply.
+  # Docker's state lives in the running kernel too (bridges, NAT rules): only a reboot clears it for sure.
+  arm_after_boot reset
+  echo "Rebooting. After boot the setup runs again; follow it with: homeserver logs reset"
+  systemctl reboot
+}
+
+# ---------- Docker repair and reinstall (spec AC-37, AC-38) ----------
+
+# Removes what Docker leaves in the kernel: bridges, veth pairs and its iptables rules. ufw's rules stay.
+docker_net_cleanup() {
+  local link tool table rule chain
+  for link in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(docker0|br-[0-9a-f]{12}|veth)' || true); do
+    ip link delete "$link" 2>/dev/null && echo "deleted $link"
+  done
+  for tool in iptables ip6tables; do
+    command -v "$tool" >/dev/null || continue
+    for table in filter nat; do
+      # Docker's rules carry no quoted comments, so splitting on spaces is safe.
+      "$tool" -t "$table" -S 2>/dev/null | grep -E '^-A ' | grep -vE '^-A DOCKER' |
+        grep -E -- '-j DOCKER|docker0|br-[0-9a-f]{12}' | while read -ra rule; do
+          "$tool" -t "$table" -D "${rule[@]:1}" && echo "$tool -t $table: removed ${rule[*]}"
+        done
+      for chain in $("$tool" -t "$table" -S 2>/dev/null | awk '$1 == "-N" && $2 ~ /^DOCKER/ {print $2}'); do
+        "$tool" -t "$table" -F "$chain"
+      done
+      for chain in $("$tool" -t "$table" -S 2>/dev/null | awk '$1 == "-N" && $2 ~ /^DOCKER/ {print $2}'); do
+        "$tool" -t "$table" -X "$chain" && echo "$tool -t $table: removed chain $chain"
+      done
+    done
+  done
+}
+
+stop_docker() {
+  systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+}
+
+# Makes the next boot run `homeserver after-boot`. Installs the unit too, for servers set up before it existed.
+arm_after_boot() {
+  mkdir -p "$STATE_DIR"
+  echo "$1" > "$AFTER_BOOT"
+  install -m 0644 "$HOMESERVER_DIR/system/homeserver-after-boot.service" /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable homeserver-after-boot.service
+}
+
+cmd_docker_repair() {
+  need_root docker repair
+  take_lock
+  mkdir -p "$LOG_DIR"
+  {
+    echo "=== docker repair $(date -Is)"
+    stop_docker
+    docker_net_cleanup
+    systemctl start containerd.service docker.service
+  } 2>&1 | tee -a "$LOG_DIR/docker.log"
+  # Docker recreates the bridges of the networks it knows; apply recreates `homeserver` if it's gone.
+  do_apply
+  echo "=== docker repair result ok" >> "$LOG_DIR/docker.log"
+}
+
+cmd_docker_reinstall() {
+  need_root docker reinstall "$@"
+  local force=0 confirm="" dir
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --force) force=1 ;;
+      --confirm=*) confirm=${1#*=} ;;
+      --confirm) confirm=${2:-}; shift ;;
+      *) die "docker reinstall: unknown option $1" ;;
+    esac
+    shift
+  done
+  [[ $force -eq 1 ]] || die "this deletes every container, image and named volume. To go ahead: sudo homeserver docker reinstall --force"
+  take_lock
+  echo "Docker reinstall on $(hostname):"
+  echo "  - stops every app, removes Docker and containerd with all containers, images and NAMED VOLUMES"
+  echo "  - deletes /var/lib/docker, /var/lib/containerd, /etc/docker, and Docker's bridges and firewall rules"
+  echo "  - keeps bind-mounted folders (/srv/homeserver/data, /srv/homeserver/komodo and other host folders)"
+  echo "  - REBOOTS, then installs Docker again and starts the apps (follow it: homeserver logs docker)"
+  echo "  Stacks built in Komodo may need a Deploy in Komodo afterwards."
+  if [[ -z $confirm ]]; then
+    read -rp "Type the hostname \"$(hostname)\" to continue: " confirm
+  fi
+  [[ $confirm == "$(hostname)" ]] || die "cancelled; nothing changed."
+  mkdir -p "$LOG_DIR"
+  {
+    echo "=== docker reinstall $(date -Is)"
+    for dir in $(compose_dirs); do
+      docker compose --project-directory "$dir" down --remove-orphans || true
+    done
+    stop_docker
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
+      docker-compose-plugin docker-ce-rootless-extras || true
+    DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y -q || true
+    rm -rf /var/lib/docker /var/lib/containerd /etc/docker
+    docker_net_cleanup
+    arm_after_boot docker
+    echo "Rebooting. After boot Docker is installed again and the apps start."
+  } 2>&1 | tee -a "$LOG_DIR/docker.log"
+  systemctl reboot
+}
+
+cmd_docker() {
+  local action=${1:-}
+  shift || true
+  case $action in
+    repair) cmd_docker_repair ;;
+    reinstall) cmd_docker_reinstall "$@" ;;
+    *) die "docker: choose repair, or reinstall --force" ;;
+  esac
+}
+
+# Run by homeserver-after-boot.service after a reset or Docker reinstall rebooted.
+cmd_after_boot() {
+  need_root after-boot
+  local mode dir
+  mode=$(cat "$AFTER_BOOT" 2>/dev/null || echo reset)
+  rm -f "$AFTER_BOOT"
+  mkdir -p "$LOG_DIR"
+  exec >> "$LOG_DIR/$mode.log" 2>&1
+  echo "=== $mode after reboot $(date -Is)"
+  # reset --reconfigure removed the answers: the first-boot setup questions take over.
+  if [[ ! -f $ETC/host.yml ]]; then
+    echo "=== $mode result ok: answer the setup questions (they start on SSH login, or: sudo homeserver setup)"
+    return
+  fi
+  take_lock
   # do_apply exits on failure, so it runs in a subshell to still write the result line.
-  if [[ ! -f $ETC/host.yml ]] || (do_apply); then
-    echo "=== reset result ok"
-  else
-    echo "=== reset result failed: apply; run sudo homeserver apply"
+  if ! (do_apply); then
+    echo "=== $mode result failed: apply; run sudo homeserver apply"
     return 1
   fi
+  if [[ $mode == docker ]]; then
+    for dir in /srv/homeserver/komodo/stacks/*/; do
+      [[ -e $dir/compose.yaml ]] || continue
+      docker compose --project-directory "$dir" up -d || echo "could not start $(basename "$dir"): Deploy it in Komodo"
+    done
+  fi
+  echo "=== $mode result ok"
 }
 
 cmd_clean() {
@@ -473,6 +675,13 @@ cmd_status() {
   if [[ -r $LOG_DIR/provision.log ]]; then
     echo "Last apply: $(grep -E '^=== (apply|result)' "$LOG_DIR/provision.log" | tail -n 2 | sed 's/^=== //' | paste -sd ' ')"
   fi
+  if [[ ! -e $STATE_DIR/backup-enabled ]]; then
+    echo "Backups:  off (turn on: sudo homeserver setup backup)"
+  elif [[ -n $(backup_overdue) ]]; then
+    echo "Backups:  WARNING: no successful backup in the last 36 hours"
+  else
+    echo "Backups:  on, nightly at 02:00"
+  fi
   if [[ -r $LOG_DIR/backup.log ]]; then
     echo "Last backup: $(grep -E '^=== (backup|backup result)' "$LOG_DIR/backup.log" | tail -n 2 | sed 's/^=== //' | paste -sd ' ')"
   fi
@@ -484,7 +693,7 @@ cmd_status() {
 
 cmd_logs() {
   local name=${1:-provision}
-  [[ $name =~ ^(provision|setup|backup|update|reset|clean)$ ]] || die "logs: choose provision, setup, backup, update, reset or clean"
+  [[ $name =~ ^(provision|setup|backup|update|reset|clean|docker)$ ]] || die "logs: choose provision, setup, backup, update, reset, clean or docker"
   [[ -r $LOG_DIR/$name.log ]] || die "no $name log yet (or run with sudo)"
   tail -n 200 "$LOG_DIR/$name.log"
 }
@@ -506,6 +715,8 @@ main() {
     reset) cmd_reset "$@" ;;
     reset-execute) cmd_reset_execute ;;
     clean) cmd_clean "$@" ;;
+    docker) cmd_docker "$@" ;;
+    after-boot) cmd_after_boot ;;
     confirm-network) cmd_confirm_network ;;
     revert-network) need_root revert-network; python3 "$WIZARD" --revert-network ;;
     -h|--help|help) usage ;;

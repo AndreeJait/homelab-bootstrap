@@ -47,8 +47,11 @@ SKIP_INTERFACE_PREFIXES = ("docker", "veth", "br-", "virbr", "tailscale", "wg")
 # The suggested static address sits high in the subnet, away from where most routers hand out DHCP leases.
 SUGGESTED_HOST_NUMBER = 200
 # Asked on other screens, not on the secrets screen.
+# A secrets.env loaded from USB may carry them anyway.
 SECRETS_OWNED_BY_OTHER_SECTIONS = {"WIFI_PASSPHRASE", "RESTIC_PASSWORD", "GDRIVE_CLIENT_ID", "GDRIVE_CLIENT_SECRET",
-                                   "BACKUP_S3_ACCESS_KEY", "BACKUP_S3_SECRET_KEY"}
+                                   "BACKUP_S3_ACCESS_KEY", "BACKUP_S3_SECRET_KEY", "BACKUP_WEBHOOK_URL"}
+# Asked only after "Use Pocket ID single sign-on?" = yes (AC-41).
+SSO_KEYS = ("POCKET_ID_URL", "KOMODO_OIDC_CLIENT_ID", "KOMODO_OIDC_CLIENT_SECRET")
 # Made by `homeserver apply` (base role), never typed.
 GENERATED_SECRETS = {"KOMODO_DB_PASSWORD", "KOMODO_JWT_SECRET", "KOMODO_WEBHOOK_SECRET", "NEXTERM_ENCRYPTION_KEY",
                      "POCKET_ID_ENCRYPTION_KEY"}
@@ -167,7 +170,8 @@ def read_env(path):
 
 
 def write_env(path, values):
-    write_file(path, "".join(f"{key}={value}\n" for key, value in values.items()), 0o600)
+    """Only keys with a value: an empty one means "not used" (AC-41)."""
+    write_file(path, "".join(f"{key}={value}\n" for key, value in values.items() if value), 0o600)
 
 
 # ---------- network ----------
@@ -511,11 +515,19 @@ def ask_secrets(ui, current):
         device, loaded = secrets_from_usb()
         ui.message("Secrets", f"Loaded {len(loaded)} values from {device}." if device
                    else "No USB stick with a secrets.env in its top folder was found. Type them instead.")
-    updated = {}
+    updated = {k: v for k, v in loaded.items() if k in SECRETS_OWNED_BY_OTHER_SECTIONS and v}
+    use_sso = None
     for key, help_text in keys:
         if key in loaded:
             updated[key] = loaded[key]
             continue
+        if key in SSO_KEYS:
+            if use_sso is None:
+                use_sso = ui.yesno("Secrets", "Use Pocket ID single sign-on (passkey login for Komodo and Nexterm)?\n"
+                                              "No: Pocket ID isn't installed.")
+            if not use_sso:
+                updated[key] = ""
+                continue
         keep = "\nLeave empty to keep the current value." if current.get(key) else "\nLeave empty to skip."
         value = ui.password("Secrets", f"{key}\n{help_text}{keep}").strip()
         value = value or current.get(key, "")
@@ -576,6 +588,11 @@ def ask_backup(ui, previous, current_secrets, data_uuid):
     previous_names = {d["name"] for d in (previous or {}).get("destinations", [])}
     destinations, updates, rclone_conf = [], {}, None
 
+    if not ui.yesno("Backups", "Set up backups?\n\nEvery night, the data and databases of all your containers are "
+                               "found automatically and backed up, encrypted, to a USB disk, Google Drive, S3 or SFTP.\n"
+                               "No: nothing is backed up. Turn it on later with: sudo homeserver setup backup"):
+        return {"destinations": []}, {}, None
+
     if ui.yesno("Backup: USB disk", "Back up to a USB disk plugged into the server? (fast restores)"):
         candidates = [c for c in data_candidates(run_json("lsblk", "-J", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,UUID,LABEL,MOUNTPOINTS"))
                       if c["uuid"] != data_uuid or c["empty"]]
@@ -635,6 +652,10 @@ def ask_backup(ui, previous, current_secrets, data_uuid):
         if not ui.yesno("Backup", "Nothing is backed up off this laptop: if it's lost or stolen, so is the data.\nContinue anyway?"):
             raise Cancelled
 
+    updates["BACKUP_WEBHOOK_URL"] = ui.input(
+        "Backup report (optional)", "Webhook URL that gets each backup's result as JSON, e.g. an n8n webhook that\n"
+        "sends you a Telegram message or e-mail. Leave empty for none:", current_secrets.get("BACKUP_WEBHOOK_URL", "")).strip()
+
     if destinations and not current_secrets.get("RESTIC_PASSWORD"):
         password = ui.password("Backup password", "Backups are encrypted with a password.\nType one, or leave empty to generate a strong one:") \
             or generate_restic_password()
@@ -673,7 +694,7 @@ def summary(host, secrets, sections):
                                      else f"disk {data['device_uuid']} ({data['fstype']})"))
     if "backup" in sections:
         names = [d["name"] for d in host["backup"]["destinations"]]
-        lines.append("Backups:  " + (", ".join(names) if names else "none") + " (nightly at 02:00)")
+        lines.append("Backups:  " + (", ".join(names) + " (nightly at 02:00)" if names else "off"))
     if "secrets" in sections:
         keys = [k for k, _ in parse_secrets_example(SECRETS_EXAMPLE.read_text())
                 if k not in SECRETS_OWNED_BY_OTHER_SECTIONS | GENERATED_SECRETS]

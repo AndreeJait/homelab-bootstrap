@@ -7,6 +7,8 @@ services:
     container_name: backrest
     restart: unless-stopped
     networks: [homeserver]   # tunnel target: http://backrest:9898
+    labels:
+      homeserver.backup: "false"   # its own settings and cache; the backups themselves are elsewhere
     volumes:
       - /srv/homeserver/backrest/data:/data
       - /srv/homeserver/backrest/config:/config

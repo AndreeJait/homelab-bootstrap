@@ -12,7 +12,7 @@ In Cloudflare **Zero Trust → Networks → Tunnels → your tunnel → Public h
 | --- | --- | --- |
 | `komodo` | HTTP | `komodo-core:9120` |
 | `nexterm` | HTTP | `nexterm:6989` |
-| `backup` | HTTP | `backrest:9898` |
+| `backup` *(only with backups on)* | HTTP | `backrest:9898` |
 | `id` *(only with Pocket ID)* | HTTP | `pocket-id:1411` |
 | `ssh` | SSH | `host.docker.internal:22` |
 
@@ -65,7 +65,7 @@ cat ~/nexterm_key            # paste this private key into a Nexterm identity
 
 Add a server with host `host.docker.internal`, port `22`, your username and that identity. Once it connects, delete `~/nexterm_key*`. Nexterm stores keys encrypted with `NEXTERM_ENCRYPTION_KEY`.
 
-## 4. Backrest
+## 4. Backrest (only when backups are on)
 
 Open `https://backup.example.com`. The first visit asks for an instance name and a login.
 

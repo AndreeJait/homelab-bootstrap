@@ -10,7 +10,7 @@ It is plain **Ubuntu Server LTS**, set up from this repository with **Ansible**.
 - lid-closed operation: no sleep, screen off, a battery charge limit where the laptop supports it
 - Docker and a firewall that allows only SSH from your LAN
 - apps reachable **only through a Cloudflare Tunnel**: no app publishes a port
-- encrypted nightly backups to a USB disk and/or Google Drive, S3 or SFTP
+- optional encrypted nightly backups (USB disk, Google Drive, S3 or SFTP) that find your containers' data and databases by themselves
 - one command to re-apply, update, back up, restore or reset everything
 
 Re-running the setup is safe. A new laptop, or a reset of the current one, gets the same server back.
@@ -22,7 +22,7 @@ Re-running the setup is safe. A new laptop, or a reset of the current one, gets 
 | [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) | Cloudflare Tunnel; the only way in from outside | — |
 | [Komodo](https://komo.do) (+ FerretDB) | Manage containers; deploy your own stacks | `http://komodo-core:9120` |
 | [Nexterm](https://github.com/gnmyt/Nexterm) | SSH / VNC / RDP in the browser | `http://nexterm:6989` |
-| [Backrest](https://github.com/garethgeorge/backrest) | Browse and restore the restic backups | `http://backrest:9898` |
+| [Backrest](https://github.com/garethgeorge/backrest) *(only with backups on)* | Browse and restore the restic backups | `http://backrest:9898` |
 | [Pocket ID](https://pocket-id.org) *(optional)* | Passkey single sign-on for Komodo and Nexterm | `http://pocket-id:1411` |
 | SSH | Shell access through the tunnel | `ssh://host.docker.internal:22` |
 
@@ -56,10 +56,11 @@ sudo homeserver status            # network, services, last apply and last backu
 sudo homeserver apply             # pull this repo and apply the configuration (safe to repeat)
 sudo homeserver setup secrets     # change one section of the answers: network | data | secrets | backup
 sudo homeserver update            # pull new images for the base apps
-sudo homeserver backup            # back up now (also runs nightly at 02:00)
+sudo homeserver backup [--plan]   # back up now (nightly at 02:00 when on); --plan shows what's included
+sudo homeserver docker repair     # fix Docker networking; `docker reinstall --force` for a clean Docker
 sudo homeserver restore           # restore app data, Komodo stacks and databases
 sudo homeserver reset --dry-run   # show what a reset to fresh Ubuntu would do
-homeserver logs [provision|setup|backup|update|reset|clean]
+homeserver logs [provision|setup|backup|update|reset|clean|docker]
 ```
 
 ## Documentation
@@ -68,7 +69,7 @@ homeserver logs [provision|setup|backup|update|reset|clean]
 | --- | --- |
 | [docs/install.md](docs/install.md) | Building the USB, adopting an existing server, the setup wizard, the network rollback |
 | [docs/apps.md](docs/apps.md) | Cloudflare hostnames and DNS, first login to every app, Pocket ID single sign-on, adding your own stacks |
-| [docs/operations.md](docs/operations.md) | Secrets, folders, backups and restore, updates, reset and clean |
+| [docs/operations.md](docs/operations.md) | Commands, folders, backups (discovery, labels, webhook) and restore, updates, Docker repair, reset and clean |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Problems found on real hardware and how to fix them |
 | [specs/home-server-os/](specs/home-server-os/) | Requirements (acceptance criteria), design decisions, task log |
 
@@ -78,6 +79,7 @@ homeserver logs [provision|setup|backup|update|reset|clean]
 bin/homeserver          the `homeserver` command (installed to /usr/local/bin)
 bin/setup-wizard        the setup questions (Python, whiptail with a plain-text fallback)
 bin/reset               reset / clean: plan, folder picker, wipe
+bin/backup-plan         finds what to back up and dump from `docker inspect`
 bootstrap.sh            adopts an existing Ubuntu Server
 scripts/build-iso.sh    builds the unattended installer ISO
 autoinstall/            Ubuntu autoinstall template used by the ISO

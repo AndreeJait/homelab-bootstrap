@@ -339,6 +339,30 @@ passwords until apply), hostname, `/etc/homeserver/` (answers + secrets), the ne
 instant, but only works for laptops installed from the ISO with that layout; the current laptop
 wasn't. Possible v2 for ISO-installed machines: take an LVM snapshot right after first boot.
 
+### Backups, changed 2026-11-30 (AC-28, AC-29, AC-39, AC-40)
+
+*User decision: backups become optional; what to back up is discovered instead of listed; the host timer stays
+the scheduler; an optional webhook (e.g. n8n) reports each run.* Discussed alternatives:
+- **Komodo procedure as scheduler:** no Komodo → no backups (Komodo was down for a day on 2026-11-26 from the
+  FerretDB permission bug), and restore would need Komodo first. Rejected.
+- **n8n as scheduler:** it decides *when*, not *what*; it would need the Docker socket or root SSH from an
+  internet-facing app, and gives no encryption/dedup/retention. Kept as an optional receiver of the webhook.
+
+`bin/backup-plan` (Python, pure functions + unit tests) reads `docker inspect` of every container and prints the
+plan as JSON: `{"paths": [...], "dumps": [{"container", "kind", "dir"?}]}`. `homeserver backup` dumps with that
+list, backs up `paths + dumps + host.yml + secrets.env`, then posts the result to `BACKUP_WEBHOOK_URL` if set.
+
+How a stack opts out or in (documented in `docs/operations.md`):
+
+```yaml
+labels:
+  homeserver.backup: "false"                         # skip this container completely
+  homeserver.backup.exclude: /srv/app/cache          # skip some of its mounts
+  homeserver.backup.db: sqlite                       # dump SQLite (can't be detected from the image)
+  homeserver.backup.db.dir: /srv/homeserver/data/app # where its *.db files are
+```
+
+### Backups (AC-28 – AC-33), first version
 ### Backups (AC-28 – AC-33)
 
 *Changed 2026-11-24 (user decision): restic runs on the host; Backrest is only the UI.* Backrest's
@@ -385,11 +409,32 @@ and Backrest rewrites the file, so Ansible can't own it without fighting it on e
   dumps into the started DB container → start the stacks.
 - Not done yet: push notification when a backup fails (Komodo alerters could do this later).
 
+### Docker repair and reinstall (AC-37, AC-38), added 2026-11-30
+
+The post-reset network fault (two `br-*` bridges with the same subnet, 2026-11-26) lived in the *running kernel*,
+which deleting files can't fix. So: `docker repair` cleans the kernel state with Docker stopped; `docker reinstall
+--force` and `reset` purge, delete Docker's state, **reboot**, and apply again after boot.
+
+```
+docker repair:   stop docker.socket, docker, containerd → ip link delete docker0, br-*, veth*
+                 → iptables/ip6tables: delete rules that jump to DOCKER* chains, flush + delete DOCKER* chains
+                   (filter + nat; ufw chains untouched) → start containerd, docker → homeserver apply
+docker reinstall --force:
+                 confirm hostname → stop stacks → purge docker-ce, docker-ce-cli, containerd.io, plugins
+                 → rm /var/lib/docker /var/lib/containerd /etc/docker → network cleanup as above
+                 → touch /var/lib/homeserver/apply-after-boot → reboot
+after boot:      homeserver-after-boot.service (ConditionPathExists=…/apply-after-boot) → `homeserver after-boot`:
+                 removes the marker; host.yml present → apply (log + "=== … result" line), otherwise the
+                 first-boot setup questions take over (reset --reconfigure)
+```
+
 ### Secrets (AC-11, AC-23)
 - Entered in the wizard at first boot (typed/pasted, or `secrets.env` loaded from a USB stick).
   Stored only in `/etc/homeserver/secrets.env` (0600 root); Ansible reads it with `no_log: true`.
 - The ISO and repo hold no secrets, so the ISO can be shared or kept on any USB.
-- `secrets.env.example` in git lists the keys with comments; `.githooks/pre-commit` blocks `secrets.env`
+- `secrets.env.example` in git lists only the keys the secrets screen asks (AC-41, changed 2026-11-30): four
+  required, the Pocket ID group behind a yes/no; Wi-Fi and backup keys are asked on their own screens;
+- `secrets.env.example` comments are the help text the wizard shows; `.githooks/pre-commit` blocks `secrets.env`
   and strings like `eyJhIjoi` (tunnel token prefix).
 - Later: SOPS + age, if you want encrypted secrets in git.
 

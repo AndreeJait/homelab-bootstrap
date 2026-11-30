@@ -1,0 +1,15 @@
+# Finishes a reset or a Docker reinstall after the reboot they end with (AC-38): applies the configuration again.
+# Armed by `homeserver reset` / `homeserver docker reinstall --force` writing /var/lib/homeserver/apply-after-boot.
+[Unit]
+Description=Home server: set up again after a reset or Docker reinstall
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/homeserver/apply-after-boot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homeserver after-boot
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

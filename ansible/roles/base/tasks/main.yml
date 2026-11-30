@@ -67,3 +67,22 @@
     mode: "0644"
     validate: /usr/sbin/sshd -t -f %s
   notify: Reload ssh
+
+# Also put in place by the installer / bootstrap.sh; copied here so existing servers get new versions.
+- name: Install the login message hook
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../system/homeserver-profile.sh"
+    dest: /etc/profile.d/homeserver.sh
+    mode: "0644"
+
+- name: Install the unit that finishes a reset or Docker reinstall after its reboot
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../system/homeserver-after-boot.service"
+    dest: /etc/systemd/system/homeserver-after-boot.service
+    mode: "0644"
+
+- name: Enable it
+  ansible.builtin.systemd:
+    name: homeserver-after-boot.service
+    enabled: true
+    daemon_reload: true

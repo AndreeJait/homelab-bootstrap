@@ -87,15 +87,19 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
   the encrypted nightly backup (a restore needs them).
 
 ### Backups
-- **AC-28 Backups on by default.** `homeserver-backup.timer` runs `homeserver backup` nightly at 02:00 Asia/Jakarta
-  (before auto-updates, AC-26): restic backs up `/srv/homeserver/data`, `user-stacks`, the DB dumps (AC-29) and
-  `/etc/homeserver/host.yml` to every destination. Backrest runs as a default stack as the web UI to browse and
-  restore those repositories. *(Changed 2026-11-24, user decision: restic on the host instead of Backrest's
-  scheduler, because Backrest's config file is undocumented and rewritten by Backrest itself.)*
-- **AC-29 Database dumps.** Each backup run first dumps every running container labelled
-  `homeserver.backup.db=postgres|mysql|sqlite` to `/srv/homeserver/backups/db/` (pg_dumpall, mysqldump/mariadb-dump
-  `--single-transaction`, SQLite online backup of every `*.db` in `homeserver.backup.db.dir`). A failed dump marks
-  the run failed but the file backup still happens. `homeserver db-dump` runs the dumps alone.
+- **AC-28 Backups are optional.** *(Changed 2026-11-30, user decision.)* The wizard asks "Set up backups?" at
+  first setup and after a reset. No → no destinations, no timer, no Backrest; `homeserver status` shows
+  "backups: off"; `homeserver setup backup` turns them on later. Yes → `homeserver-backup.timer` runs
+  `homeserver backup` nightly at 02:00 Asia/Jakarta: database dumps (AC-29), then restic backs up the discovered
+  paths (AC-39), the dumps and `/etc/homeserver/{host.yml,secrets.env}` to every destination. Backrest runs as the
+  web UI only while backups are on.
+- **AC-29 Database dumps, discovered.** *(Changed 2026-11-30.)* Each run dumps every running container that is a
+  database by its image — `postgres`/`postgis`/`timescale`/`documentdb` (pg_dumpall), `mysql`/`mariadb`
+  (`--all-databases --single-transaction`), `mongo` (mongodump --archive), `redis` (`SAVE`, the RDB file is then in
+  its mounted folder) — or by label `homeserver.backup.db=postgres|mysql|mongo|redis|sqlite` (the label wins;
+  SQLite needs `homeserver.backup.db.dir`). Credentials come from the container's own environment. Containers
+  labelled `homeserver.backup=false` are skipped. A failed dump marks the run failed but the file backup still
+  happens. `homeserver db-dump` runs the dumps alone.
 - **AC-30 Choose destinations.** `homeserver setup backup` (also a wizard step) lets the user add one or more
   destinations: local/USB disk, S3-compatible (AWS S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO),
   SFTP, or Google Drive (rclone). Google Drive needs the user's own Google OAuth client (rclone's shared client
@@ -106,9 +110,40 @@ and re-set-up without reinstalling. Re-running the configuration is always safe.
   `secrets.env`, and shown once with a clear "save this somewhere off the server" warning;
   setup does not continue until the user confirms. Without it, backups cannot be restored.
 - **AC-32 Restore works.** `homeserver restore [destination]` lists snapshots, asks for the hostname, stops all
-  apps, restores data, user-stacks and dumps, puts the databases back from the dumps, and starts the apps.
+  apps, restores every backed-up path except `/etc/homeserver` (those two files land in
+  `/srv/homeserver/restore/etc-homeserver/` to copy back by hand), puts the databases back from the dumps, and
+  starts the apps.
   `homeserver backup-info` prints the repository URIs and password for connecting Backrest's UI.
 - **AC-33 Retention.** Keep 7 daily, 4 weekly, 6 monthly (`restic forget` after each backup); prune on Sundays.
+- **AC-39 Back up what the containers use.** *(Added 2026-11-30.)* The paths are discovered from Docker at backup
+  time: every bind-mount source folder and named volume of every container (running or stopped), plus
+  `/srv/homeserver/data` and `/srv/homeserver/komodo`. Skipped: containers labelled `homeserver.backup=false`;
+  mounts labelled out with `homeserver.backup.exclude=<path>[,<path>]`; system paths (`/proc`, `/sys`, `/dev`,
+  `/run`, `/var/run`, `/etc`, `/usr`, `/boot`, `/`), single files, the Docker socket, the backup disk; and the data
+  folders of dumped Postgres/MySQL/Mongo containers (`/var/lib/postgresql*`, `/var/lib/mysql`, `/data/db`), which
+  the dumps cover. `homeserver backup --plan` prints what would be backed up and dumped, without backing up.
+- **AC-40 Know when backups stop.** *(Added 2026-11-30.)* `homeserver status` and the SSH login message warn when
+  backups are on and the newest successful snapshot is older than 36 hours. Optional `BACKUP_WEBHOOK_URL`: after
+  every run, a JSON POST `{host, result, failed, started, finished, paths, dumps}` (e.g. to an n8n webhook for
+  Telegram/e-mail alerts); a webhook failure never fails the backup.
+
+### Docker
+- **AC-37 Repair Docker networking.** *(Added 2026-11-30.)* `homeserver docker repair` stops Docker, deletes
+  leftover bridges (`docker0`, `br-*`), veth links and Docker's iptables rules/chains (ufw's stay), starts Docker
+  and re-applies. Images, containers, volumes and data are kept.
+- **AC-38 Force-reinstall Docker.** *(Added 2026-11-30.)* `homeserver docker reinstall --force` (asks for the
+  hostname unless `--confirm=<hostname>`) purges Docker and containerd, deletes `/var/lib/docker`,
+  `/var/lib/containerd` and `/etc/docker` (containers, images and named volumes are lost; bind-mounted folders
+  are kept), reboots so no kernel state survives, and re-applies after boot (`homeserver-after-boot.service`).
+  `homeserver reset` uses the same path: it reboots after the wipe and re-applies (or starts the setup questions
+  with `--reconfigure`) after boot.
+
+### Secrets
+- **AC-41 Only the needed values.** *(Added 2026-11-30.)* `secrets.env.example` lists only what the secrets screen
+  asks: the four required values (`CF_TUNNEL_TOKEN`, `KOMODO_ADMIN_USERNAME`, `KOMODO_ADMIN_PASSWORD`, `KOMODO_URL`)
+  and the Pocket ID group, which is asked only after "Use Pocket ID single sign-on?" = yes. Wi-Fi and backup values
+  are asked on their own screens only when used. Generated keys (AC-36) are not listed. Empty values are not
+  written to `/etc/homeserver/secrets.env`.
 
 ### Existing laptops: adopt, reset, clean
 - **AC-12 Adopt existing laptop.** A server not installed from the ISO joins with one command

@@ -1,13 +1,15 @@
 - name: Choose the stacks to run
   ansible.builtin.set_fact:
     stacks_active: "{{ stacks_enabled + (['tunnel'] if tunnel_ready else []) + (['komodo'] if komodo_ready else [])
-                       + (['pocket-id'] if pocket_id_ready else []) }}"
+                       + (['pocket-id'] if pocket_id_ready else []) + (['backup'] if backup_ready else []) }}"
   vars:
     tunnel_ready: "{{ base_secrets.CF_TUNNEL_TOKEN | default('') | length > 0 }}"
     # Komodo is set up with user registration off, so without a first admin nobody could ever log in.
     komodo_ready: "{{ (base_secrets.KOMODO_ADMIN_USERNAME | default('') | length > 0)
                       and (base_secrets.KOMODO_ADMIN_PASSWORD | default('') | length > 0) }}"
     pocket_id_ready: "{{ base_secrets.POCKET_ID_URL | default('') | length > 0 }}"
+    # Backrest only shows the backups, so it runs only while backups are on (AC-28).
+    backup_ready: "{{ (backup | default({})).destinations | default([]) | length > 0 }}"
 
 - name: Explain what isn't started yet
   ansible.builtin.debug:

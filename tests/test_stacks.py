@@ -15,6 +15,8 @@ def services(stack):
     return yaml.safe_load((stack / "compose.yaml").read_text())["services"]
 
 
+GENERATED = set(yaml.safe_load((REPO / "ansible/roles/base/defaults/main.yml").read_text())["base_generated_secrets"])
+
 class StackRules(unittest.TestCase):
     def test_every_enabled_stack_exists(self):
         names = {s.name for s in STACKS}
@@ -55,11 +57,10 @@ class StackRules(unittest.TestCase):
         self.assertIn(f"{root}:{root}", periphery["volumes"])
         self.assertEqual(root, "/srv/homeserver/komodo")
 
-    def test_generated_secrets_are_listed_and_never_asked(self):
-        base_defaults = yaml.safe_load((REPO / "ansible/roles/base/defaults/main.yml").read_text())
+    def test_generated_secrets_are_never_asked(self):
         example = (REPO / "secrets.env.example").read_text()
-        for key in base_defaults["base_generated_secrets"]:
-            self.assertRegex(example, rf"(?m)^{key}=$")
+        for key in GENERATED:
+            self.assertNotRegex(example, rf"(?m)^{key}=")
 
     def test_containers_restart_and_have_fixed_names(self):
         for stack in STACKS:
@@ -88,7 +89,7 @@ class StackRules(unittest.TestCase):
 
     def test_stack_env_keys_are_asked_by_the_wizard(self):
         example = (REPO / "secrets.env.example").read_text()
-        computed = {"SERVER_NAME", "KOMODO_OIDC_ENABLED"}  # derived by the stacks role
+        computed = {"SERVER_NAME", "KOMODO_OIDC_ENABLED"} | GENERATED  # derived by the stacks / base role
         for keys in STACKS_DEFAULTS["stacks_env"].values():
             for key in set(keys) - computed:
                 self.assertRegex(example, rf"(?m)^{key}=")

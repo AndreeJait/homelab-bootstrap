@@ -18,6 +18,7 @@
     state: directory
     mode: "{{ item.mode }}"
   loop:
+    - { path: /var/lib/homeserver, mode: "0755" }
     - { path: /etc/homeserver/restic, mode: "0700" }
     - { path: /etc/homeserver/rclone, mode: "0700" }
     - { path: /srv/homeserver/backups/db, mode: "0750" }
@@ -75,6 +76,15 @@
     dest: /etc/systemd/system/{{ item }}
     mode: "0644"
   loop: [homeserver-backup.service, homeserver-backup.timer]
+
+# Read by `homeserver status` and the login message to warn when backups stop (AC-40).
+- name: Mark backups as on or off
+  ansible.builtin.file:
+    path: /var/lib/homeserver/backup-enabled
+    state: "{{ 'touch' if backup_destinations | length > 0 else 'absent' }}"
+    mode: "0644"
+    modification_time: preserve
+    access_time: preserve
 
 - name: Run the backup every night when there is somewhere to back up to
   ansible.builtin.systemd:

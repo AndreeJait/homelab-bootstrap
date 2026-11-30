@@ -67,35 +67,42 @@ App data lives in `/srv/homeserver/data`. Keep it on the system disk, or choose 
 
 ### 3. Secrets
 
-Type or paste each value, or load a filled-in `secrets.env` from the top folder of a USB stick. Every key is listed and explained in [`secrets.env.example`](../secrets.env.example).
+Type or paste each value, or load a filled-in `secrets.env` from the top folder of a USB stick. Only these are asked:
 
 | Key | Needed for |
 | --- | --- |
 | `CF_TUNNEL_TOKEN` | cloudflared. Get it from Cloudflare Zero Trust → Networks → Tunnels → your tunnel → install token |
 | `KOMODO_ADMIN_USERNAME`, `KOMODO_ADMIN_PASSWORD` | Komodo's first admin account |
 | `KOMODO_URL` | The address you open Komodo at, e.g. `https://komodo.example.com` |
-| `POCKET_ID_URL` | Optional. Installs Pocket ID at e.g. `https://id.example.com` |
-| `KOMODO_OIDC_CLIENT_ID`, `KOMODO_OIDC_CLIENT_SECRET` | Optional. Komodo sign-in through Pocket ID |
-| `WIFI_PASSPHRASE` | Only when the server uses Wi-Fi |
 
-You don't type these; `homeserver apply` generates them once and keeps them:
+Then the wizard asks **"Use Pocket ID single sign-on?"**. Only if you say yes does it ask `POCKET_ID_URL` (e.g. `https://id.example.com`) and the Komodo OIDC client ID and secret. Leave the client ID and secret empty until Pocket ID runs and the client exists.
+
+Empty values aren't saved, so `/etc/homeserver/secrets.env` holds only what you use. Other values are asked on their own screens, and only when you use them: the Wi-Fi password on the network screen, the backup password and destination keys on the backup screen.
+
+The apps' internal keys are generated once by `homeserver apply` and kept:
 - `KOMODO_DB_PASSWORD`
 - `KOMODO_JWT_SECRET`
 - `KOMODO_WEBHOOK_SECRET`
 - `NEXTERM_ENCRYPTION_KEY`
 - `POCKET_ID_ENCRYPTION_KEY`
 
-They are included in the nightly backup. Without `NEXTERM_ENCRYPTION_KEY`, Nexterm's saved credentials can't be read.
+They are part of the backup. Without `NEXTERM_ENCRYPTION_KEY`, Nexterm's saved credentials can't be read.
 
-### 4. Backups
+### 4. Backups (optional)
 
-Choose any of these destinations:
+The first question is **"Set up backups?"**. Answer no and nothing is backed up; you can run `sudo homeserver setup backup` later.
+
+If you answer yes, choose the destinations:
 - **USB disk:** a dedicated disk, mounted at `/mnt/backup` when plugged in.
-- **Google Drive:** needs your own Google OAuth client, of type "Desktop app". The wizard prints an `rclone authorize` command to run on a machine with a browser, then you paste the result back.
-- **S3-compatible:** AWS S3, Cloudflare R2, Backblaze B2, Wasabi or MinIO.
+- **Google Drive:** needs your own Google OAuth client, of type "Desktop app", and the app must be *published*. In testing mode Google expires the login after a week. The wizard prints an `rclone authorize` command to run on a machine with a browser, then you paste the result back.
+- **S3-compatible:** Cloudflare R2, Backblaze B2, AWS S3, Wasabi or MinIO.
 - **SFTP:** another machine over SSH.
 
-The wizard then sets the restic password. Type one, or leave it empty and the wizard generates one. **Save it in a password manager**: no backup can be restored without it. To check you saved it, you type its last 4 characters.
+Then:
+- **Webhook (optional):** a URL that gets each run's result, e.g. an n8n workflow that messages you on Telegram.
+- **restic password:** type one, or leave it empty to generate one. **Save it in a password manager**: no backup can be restored without it. To check you saved it, you type its last 4 characters.
+
+What gets backed up is found automatically; see [operations.md](operations.md#backups).
 
 ## What the setup changes
 
@@ -107,6 +114,6 @@ The wizard then sets the restic password. Type one, or leave it empty and the wi
 | Docker | Docker Engine and compose from Docker's apt repository; small log files; your user in the `docker` group |
 | Folders | `/srv/homeserver/`: `stacks` (this repo's apps), `komodo` (your stacks), `data`, `backups`, `backrest`, `restore` |
 | Apps | The stacks in `stacks/`, on the Docker network `homeserver` (`172.30.0.0/24`) |
-| Backups | restic repositories per destination, plus a systemd timer that runs nightly at 02:00 |
+| Backups | Only if turned on: restic repositories per destination, a timer that runs nightly at 02:00, and Backrest |
 
 Next: [set up the apps](apps.md).
